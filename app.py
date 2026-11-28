@@ -403,14 +403,26 @@ with tab1:
         """, unsafe_allow_html=True)
 
     # 2. الدولار
-    with st.expander("💵 مؤشر الدولار (DXY) — القيمة الحالية: " + f"{data['dxy_value']:.2f}"):
+    dxy_change = data.get('dxy_change', 0.0)
+    dxy_sources = data.get('sources') if isinstance(data.get('sources'), dict) else {}
+    dxy_change_source = str(dxy_sources.get('dxy_change', 'احتياطي'))
+    if 'احتياطي' in dxy_change_source:
+        dxy_change_status = '⚠️ تغير 5 جلسات غير محسوب من FRED؛ لا يمكن استنتاج اتجاهه.'
+    elif dxy_change > 0:
+        dxy_change_status = '⚠️ مؤشر الدولار الواسع يقوى — ضغط محتمل على الذهب.'
+    elif dxy_change < 0:
+        dxy_change_status = '🟢 مؤشر الدولار الواسع يضعف — دعم محتمل للذهب.'
+    else:
+        dxy_change_status = 'لا يوجد تغير مسجل خلال 5 جلسات.'
+
+    with st.expander("💵 مؤشر الدولار الأمريكي الواسع (DTWEXBGS، ليس ICE DXY) — القيمة الحالية: " + f"{data['dxy_value']:.2f}"):
         st.markdown(f"""
         <div class="explainer-box">
-        <strong>ما هو؟</strong> مؤشر يقيس قوة الدولار الأمريكي مقابل سلة من العملات الرئيسية (يورو، ين، جنيه، إلخ).<br><br>
+        <strong>ما هو؟</strong> سلسلة DTWEXBGS من الاحتياطي الفيدرالي، وتقيس القيمة الاسمية للدولار مقابل سلة واسعة مرجحة تجارياً من الشركاء التجاريين للولايات المتحدة. ليست مؤشر ICE DXY ذي السلة الثابتة والأوزان المختلفة.<br><br>
         <strong>لماذا يهم الذهب؟</strong> الذهب مسعّر بالدولار. عندما يقوى الدولار، يصبح الذهب أكثر تكلفة لحاملي العملات الأخرى، فينخفض الطلب.<br><br>
         <strong>العلاقة:</strong> عكسية. ارتفاع الدولار = ضغط على الذهب.<br><br>
-        <strong>التغير في 5 أيام:</strong> {data['dxy_change']*100:+.2f}% 
-        {'⚠️ الدولار يقوى — ضغط على الذهب' if data['dxy_change'] > 0 else '🟢 الدولار يضعف — داعم للذهب'}
+        <strong>التغير في 5 جلسات:</strong> {dxy_change*100:+.2f}% ({dxy_change_source})<br>
+        {dxy_change_status}
         </div>
         """, unsafe_allow_html=True)
 
@@ -594,15 +606,18 @@ with st.sidebar:
     st.markdown("## 📚 مصادر البيانات")
     sources = data['sources']
     for key, label in [('gold','🥇 الذهب'), ('vix','📊 VIX'),
-                        ('dxy','💵 الدولار'), ('nasdaq','📈 ناسداك'),
+                        ('dxy','💵 الدولار الواسع DTWEXBGS'),
+                        ('dxy_change','📉 تغير الدولار 5 جلسات'),
+                        ('nasdaq','📈 ناسداك'),
                         ('treasury','🏛️ السندات')]:
-        icon = "✅" if "احتياطي" not in sources[key] else "⚠️"
-        st.markdown(f"{icon} **{label}:** {sources[key]}")
+        source = str(sources.get(key, "⚠️ احتياطي — مصدر غير محدد"))
+        icon = "✅" if "احتياطي" not in source else "⚠️"
+        st.markdown(f"{icon} **{label}:** {source}")
     
     st.markdown("---")
     st.markdown("## 📊 المؤشرات الحية")
     st.metric("VIX", f"{data['vix']:.2f}")
-    st.metric("الدولار (DXY)", f"{data['dxy_value']:.2f}")
+    st.metric("الدولار الواسع (DTWEXBGS)", f"{data['dxy_value']:.2f}")
     st.metric("عائد 10 سنوات", f"{data['treasury_yield']:.2f}%")
     st.metric("ناسداك", f"{data['nasdaq_value']:,.0f}")
     st.metric("الارتباط بالأسهم", f"{data['gold_equity_corr']:.2f}")

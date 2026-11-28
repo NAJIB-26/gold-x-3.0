@@ -52,5 +52,10 @@ def fetch_all_data():
             'algo_intensity': 0.75, 'open_interest_ratio': 1.5,
             'etf_outflow_ratio': 0.01, 'ai_bubble_score': 0.75,
             'ai_earnings_surprise': -0.02, 'ipo_sentiment': 0.0,
-            'sources': {'gold': '⚠️ احتياطي', 'vix': '⚠️ احتياطي', 'dxy': '⚠️ احتياطي', 'nasdaq': '⚠️ احتياطي', 'treasury': '⚠️ احتياطي'}
+            'sources': {
+                'gold': '⚠️ احتياطي', 'vix': '⚠️ احتياطي',
+                'dxy': '⚠️ احتياطي — مصدر DTWEXBGS غير متاح',
+                'dxy_change': '⚠️ احتياطي — تغير 5 جلسات غير محسوب من FRED',
+                'nasdaq': '⚠️ احتياطي', 'treasury': '⚠️ احتياطي'
+            }
         }

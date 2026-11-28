@@ -340,13 +340,24 @@ def fetch_and_save():
         for data_key, (series_id, source_key) in FRED_INDICATORS.items():
             try:
                 indicator_values[data_key] = fetch_fred(series_id)
-                indicator_sources[source_key] = "FRED"
+                indicator_sources[source_key] = (
+                    "FRED — DTWEXBGS (المؤشر الاسمي الواسع)"
+                    if series_id == "DTWEXBGS"
+                    else "FRED"
+                )
                 print(f"Indicator updated from FRED: {series_id}.")
             except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
                 indicator_values[data_key] = INDICATOR_DEFAULTS[data_key]
-                indicator_sources[source_key] = "احتياطي"
+                indicator_sources[source_key] = (
+                    "احتياطي — تعذرت قراءة DTWEXBGS"
+                    if series_id == "DTWEXBGS"
+                    else "احتياطي"
+                )
                 error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
                 print(f"FRED unavailable for {series_id}; using fallback ({error}).")
+
+        # dxy_change is consumed by the model but is not yet derived from FRED.
+        indicator_sources["dxy_change"] = "احتياطي — تغير 5 جلسات غير محسوب من FRED"
 
         data = _build_data(previous_data, gold_data)
         data.update(indicator_values)
