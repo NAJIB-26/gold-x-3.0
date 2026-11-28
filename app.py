@@ -4,9 +4,55 @@ GOLD-X 3.0 — المنصة الاستثمارية المتكاملة
 """
 import streamlit as st
 import plotly.graph_objects as go
+import requests
+import pandas as pd
 from data_fetcher import fetch_all_data
 from model import gold_x_model
 from news_fetcher import get_news, is_live, FEEDS
+
+
+@st.cache_data(ttl=300)
+def get_historical_data(timeframe="يومي (1D)"):
+    """Load and validate historical OHLC data published in chart_data.json."""
+    url = "https://raw.githubusercontent.com/NAJIB-26/gold-x-3.0/main/chart_data.json"
+    try:
+        response = requests.get(url, timeout=15)
+        response.raise_for_status()
+        raw_data = response.json()
+        required = ("dates", "open", "high", "low", "close")
+        if not isinstance(raw_data, dict) or any(key not in raw_data for key in required):
+            return None
+        lengths = {len(raw_data[key]) for key in required}
+        if len(lengths) != 1 or not lengths or next(iter(lengths)) == 0:
+            return None
+
+        df = pd.DataFrame(
+            {
+                "Open": raw_data["open"],
+                "High": raw_data["high"],
+                "Low": raw_data["low"],
+                "Close": raw_data["close"],
+            },
+            index=pd.to_datetime(raw_data["dates"], errors="coerce"),
+        )
+        df = df.replace([float("inf"), float("-inf")], float("nan"))
+        df = df.apply(pd.to_numeric, errors="coerce").dropna()
+        df = df.loc[~df.index.isna()].sort_index()
+        df = df[~df.index.duplicated(keep="last")]
+        if df.empty:
+            return None
+
+        if timeframe == "أسبوعي (1W)":
+            df = df.resample("W").agg(
+                {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+            ).dropna()
+        elif timeframe == "شهري (1M)":
+            df = df.resample("ME").agg(
+                {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+            ).dropna()
+        return df if not df.empty else None
+    except Exception:
+        return None
 
 
 # ═══════════════════════════════════════════════════
@@ -277,29 +323,62 @@ with tab1:
 
     st.markdown("<hr>", unsafe_allow_html=True)
 
-    # ─── مخطط العوامل ───
-    st.markdown("### 🔍 تفصيل العوامل المؤثرة")
-    bd = result['breakdown']
-    fig = go.Figure(data=[go.Bar(
-        x=['اقتصادي', 'تدفقات', 'ذكاء اصطناعي'],
-        y=[bd['economic']*100, bd['flow']*100, bd['ai']*100],
-        marker=dict(color=['#00E676', '#FF9800', '#2196F3'],
-                    line=dict(color='#FFFFFF', width=1)),
-        text=[f"{bd['economic']*100:.2f}%", f"{bd['flow']*100:.2f}%", f"{bd['ai']*100:.2f}%"],
-        textposition='outside'
-    )])
-    fig.update_layout(
-        template='plotly_dark',
-        plot_bgcolor='rgba(10,14,39,0.9)',
-        paper_bgcolor='rgba(10,14,39,0.9)',
-        font=dict(family="Cairo", size=14, color='#FFFFFF'),
-        yaxis_title="التأثير على السعر (%)",
-        yaxis=dict(gridcolor='#2A3463'),
-        xaxis=dict(gridcolor='#2A3463'),
-        height=350,
-        margin=dict(l=20, r=20, t=20, b=20)
+    # ─── الشارت التفاعلي (بدل تفصيل العوامل) ───
+    st.markdown("### 📉 التحليل الفني وحركة السعر (الشارت)")
+
+    timeframe = st.radio(
+        "اختر الإطار الزمني:",
+        ("يومي (1D)", "أسبوعي (1W)", "شهري (1M)"),
+        horizontal=True,
+        label_visibility="collapsed",
     )
-    st.plotly_chart(fig, use_container_width=True)
+
+    with st.spinner("جاري تحميل الشارت..."):
+        df_chart = get_historical_data(timeframe)
+
+    if df_chart is not None and not df_chart.empty:
+        df_chart = df_chart.copy()
+        df_chart["MA50"] = df_chart["Close"].rolling(window=50, min_periods=50).mean()
+        df_chart["MA200"] = df_chart["Close"].rolling(window=200, min_periods=200).mean()
+
+        fig_chart = go.Figure()
+        fig_chart.add_trace(go.Candlestick(
+            x=df_chart.index,
+            open=df_chart["Open"],
+            high=df_chart["High"],
+            low=df_chart["Low"],
+            close=df_chart["Close"],
+            name="الذهب",
+            increasing_line_color="#00E676",
+            decreasing_line_color="#FF5252",
+        ))
+
+        if len(df_chart) >= 50:
+            fig_chart.add_trace(go.Scatter(
+                x=df_chart.index, y=df_chart["MA50"],
+                line=dict(color="#FFC107", width=1.5), name="متوسط 50",
+            ))
+        if len(df_chart) >= 200:
+            fig_chart.add_trace(go.Scatter(
+                x=df_chart.index, y=df_chart["MA200"],
+                line=dict(color="#2196F3", width=1.5), name="متوسط 200",
+            ))
+
+        fig_chart.update_layout(
+            template="plotly_dark",
+            plot_bgcolor="rgba(10,14,39,0.9)",
+            paper_bgcolor="rgba(10,14,39,0.9)",
+            font=dict(family="Cairo", size=14, color="#FFFFFF"),
+            xaxis_rangeslider_visible=False,
+            height=450,
+            margin=dict(l=20, r=20, t=20, b=20),
+            yaxis=dict(gridcolor="#2A3463", title="السعر ($)"),
+            xaxis=dict(gridcolor="#2A3463"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_chart, use_container_width=True)
+    else:
+        st.warning("⚠️ تعذر جلب بيانات الشارت حالياً. تأكد من تحديث الروبوت (Action) لإنشاء ملف chart_data.json.")
 
     st.markdown("<hr>", unsafe_allow_html=True)
 
