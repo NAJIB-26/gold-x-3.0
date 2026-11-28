@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import math
 import os
@@ -23,11 +25,19 @@ INDICATOR_DEFAULTS = {
     "volume_spike": 1.0,
 }
 SOURCE_KEYS = ("gold", "vix", "dxy", "nasdaq", "treasury")
-LIVE_INDICATORS = {
-    "dxy_value": ("DXY", 104.3, "dxy"),
-    "nasdaq_value": ("IXIC", 22000.0, "nasdaq"),
-    "vix": ("VIX", 20.0, "vix"),
-    "treasury_yield": ("US10Y", 4.92, "treasury"),
+STOOQ_INDICATORS = {
+    "dxy_value": ("https://stooq.com/q/l/?s=^dxy&f=sd2t2ohlcv&h&e=csv", "dxy"),
+    "nasdaq_value": ("https://stooq.com/q/l/?s=^ndq&f=sd2t2ohlcv&h&e=csv", "nasdaq"),
+    "vix": ("https://stooq.com/q/l/?s=^vix&f=sd2t2ohlcv&h&e=csv", "vix"),
+    "treasury_yield": ("https://stooq.com/q/l/?s=10yusy.b&f=sd2t2ohlcv&h&e=csv", "treasury"),
+}
+CONVEXTRADE_INDICATORS = {
+    "vix": ("https://convextrade.com/api/public/metrics/vixcls", "vixcls", "vix"),
+    "treasury_yield": (
+        "https://convextrade.com/api/public/metrics/dgs10",
+        "dgs10",
+        "treasury",
+    ),
 }
 
 
@@ -168,44 +178,99 @@ def fetch_twelve_data():
         return None, None
 
 
-def fetch_twelve_indicators():
-    """جلب المؤشرات المطلوبة؛ فشل أي رمز يعيد قيمته الافتراضية فقط."""
-    api_key = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
+def _fetch_stooq_close(url):
+    response = requests.get(
+        url,
+        timeout=REQUEST_TIMEOUT,
+        headers={"User-Agent": "gold-x-3.0 data updater"},
+    )
+    response.raise_for_status()
+    reader = csv.DictReader(io.StringIO(response.text.lstrip("\ufeff").strip()))
+    if not reader.fieldnames:
+        raise DataSourceError("Stooq returned an empty CSV")
+
+    close_column = next(
+        (name for name in reader.fieldnames if name.strip().strip('"').lower() == "close"),
+        None,
+    )
+    if close_column is None:
+        raise DataSourceError("Stooq CSV has no Close column")
+
+    rows = list(reader)
+    if not rows:
+        raise DataSourceError("Stooq CSV has no data rows")
+    close = _positive_number(rows[-1].get(close_column))
+    if close is None:
+        raise DataSourceError("Stooq returned an invalid Close value")
+    return close
+
+
+def fetch_stooq_macro():
+    """جلب DXY وناسداك وVIX وعائد 10 سنوات من نقاط Stooq بصيغة CSV."""
     values = {}
     sources = {}
 
-    for data_key, (symbol, fallback_value, source_key) in LIVE_INDICATORS.items():
+    for data_key, (url, source_key) in STOOQ_INDICATORS.items():
         try:
-            if not api_key:
-                raise DataSourceError("TWELVE_DATA_API_KEY is not configured")
-
-            response = _get_json(
-                f"{TWELVE_DATA_BASE}/price",
-                {"symbol": symbol, "apikey": api_key},
-            )
-            value = _positive_number(response.get("price"))
-            if value is None:
-                code = response.get("code")
-                message = response.get("message")
-                reason = f"API code {code}" if code is not None else "no valid price returned"
-                if isinstance(message, str) and message.strip():
-                    safe_message = " ".join(message.split())[:160]
-                    if api_key:
-                        safe_message = safe_message.replace(api_key, "[REDACTED]")
-                    reason = f"{reason}: {safe_message}"
-                raise DataSourceError(reason)
-
-            values[data_key] = value
-            sources[source_key] = f"Twelve Data ({symbol})"
-            print(f"Indicator updated from Twelve Data: {symbol}.")
-        except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
-            values[data_key] = fallback_value
-            sources[source_key] = f"⚠️ احتياطي — تعذر جلب {symbol} من Twelve Data"
-            reason = str(exc).replace(api_key, "[REDACTED]") if api_key else str(exc)
-            reason = " ".join(reason.split())[:200] or type(exc).__name__
-            print(f"Indicator unavailable: {symbol}; using its fallback value. Reason: {reason}")
+            values[data_key] = _fetch_stooq_close(url)
+            sources[source_key] = "Stooq"
+            print(f"Indicator updated from Stooq: {source_key}.")
+        except (DataSourceError, requests.RequestException, csv.Error, ValueError, TypeError) as exc:
+            values[data_key] = None
+            sources[source_key] = None
+            print(f"Stooq unavailable for {source_key}; fallback will be used ({type(exc).__name__}).")
 
     return values, sources
+
+
+def _extract_metric_value(payload, metric_key):
+    """استخراج آخر قيمة رقمية من استجابات JSON عامة ومهيكلة."""
+    if isinstance(payload, dict):
+        preferred_keys = (metric_key, "value", "close", "price", "latest", "last")
+        lower_keys = {str(key).lower(): key for key in payload}
+        for preferred in preferred_keys:
+            actual_key = lower_keys.get(preferred.lower())
+            if actual_key is None:
+                continue
+            item = payload[actual_key]
+            value = _positive_number(item)
+            if value is not None:
+                return value
+            nested = _extract_metric_value(item, metric_key)
+            if nested is not None:
+                return nested
+
+        for container in ("observations", "data", "results", "values", "series"):
+            actual_key = lower_keys.get(container)
+            if actual_key is not None:
+                value = _extract_metric_value(payload[actual_key], metric_key)
+                if value is not None:
+                    return value
+        return None
+
+    if isinstance(payload, list):
+        rows = payload
+        if all(isinstance(row, dict) for row in rows):
+            rows = sorted(
+                rows,
+                key=lambda row: str(row.get("date", row.get("datetime", ""))),
+            )
+        for item in reversed(rows):
+            value = _extract_metric_value(item, metric_key)
+            if value is not None:
+                return value
+        return None
+
+    return _positive_number(payload)
+
+
+def fetch_convextrade_metric(url, metric_key):
+    """جلب قيمة احتياطية من واجهة ConvexTrade العامة."""
+    payload = _get_json(url)
+    value = _extract_metric_value(payload, metric_key)
+    if value is None:
+        raise DataSourceError("ConvexTrade response contains no valid metric value")
+    return value
 
 
 def fetch_xaus_api():
@@ -328,7 +393,36 @@ def fetch_and_save():
         return False
 
     try:
-        indicator_values, indicator_sources = fetch_twelve_indicators()
+        indicator_values, indicator_sources = fetch_stooq_macro()
+        for data_key, fallback_value in (
+            ("dxy_value", INDICATOR_DEFAULTS["dxy_value"]),
+            ("nasdaq_value", INDICATOR_DEFAULTS["nasdaq_value"]),
+            ("vix", INDICATOR_DEFAULTS["vix"]),
+            ("treasury_yield", INDICATOR_DEFAULTS["treasury_yield"]),
+        ):
+            if indicator_values.get(data_key) is not None:
+                continue
+
+            source_key = next(
+                source_key
+                for field, (_, source_key) in STOOQ_INDICATORS.items()
+                if field == data_key
+            )
+            convex_config = CONVEXTRADE_INDICATORS.get(data_key)
+            if convex_config:
+                url, metric_key, convex_source_key = convex_config
+                try:
+                    indicator_values[data_key] = fetch_convextrade_metric(url, metric_key)
+                    indicator_sources[convex_source_key] = "ConvexTrade"
+                    print(f"Indicator updated from ConvexTrade: {metric_key}.")
+                    continue
+                except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
+                    print(f"ConvexTrade unavailable for {metric_key}; using fallback ({type(exc).__name__}).")
+
+            indicator_values[data_key] = fallback_value
+            indicator_sources[source_key] = f"⚠️ احتياطي — تعذر جلب {data_key} من المصادر"
+            print(f"Indicator using default fallback: {data_key}.")
+
         data = _build_data(previous_data, gold_data)
         data.update(indicator_values)
         data["sources"].update(indicator_sources)
