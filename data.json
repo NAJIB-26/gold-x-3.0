@@ -1,21 +1,20 @@
 {
-    "current_price": 3639.60009765625,
+    "current_price": 3628.0,
     "price_change": 0.0,
     "dxy_value": 104.3,
     "dxy_change": 0.0,
-    "nasdaq_value": 24129.5,
-    "sp500_change_5d": 0.00165795689993109,
-    "vix": 23.809999465942383,
-    "treasury_yield": 4.935999870300293,
+    "nasdaq_value": 22000.0,
+    "sp500_change_5d": 0.0,
+    "vix": 20.0,
+    "treasury_yield": 4.92,
     "gold_equity_corr": 0.45,
     "gold_ai_correlation": 0.45,
     "volume_spike": 1.0,
     "sources": {
-        "gold": "آخر بيانات محفوظة (احتياطي)",
-        "vix": "آخر بيانات محفوظة (احتياطي)",
-        "dxy": "آخر بيانات محفوظة (احتياطي)",
-        "nasdaq": "آخر بيانات محفوظة (احتياطي)",
-        "treasury": "آخر بيانات محفوظة (احتياطي)"
-    },
-    "last_update": "2026-11-28 20:36:24"
+        "gold": "Yahoo",
+        "vix": "Yahoo",
+        "dxy": "Yahoo",
+        "nasdaq": "Yahoo",
+        "treasury": "Yahoo"
+    }
 }
