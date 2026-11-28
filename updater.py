@@ -69,12 +69,16 @@ def _positive_number(value):
     return number if math.isfinite(number) and number > 0 else None
 
 
-def fetch_fred(series_id):
-    """جلب أحدث قيمة صالحة لسلسلة FRED، مع تخطي المشاهدات الفارغة."""
+def fetch_fred(series_id, observation_count=1):
+    """جلب أحدث عدد مطلوب من القراءات الصالحة، مع تخطي المشاهدات الفارغة."""
     api_key = os.environ.get("FRED_API_KEY", "").strip()
     if not api_key:
         raise DataSourceError("FRED_API_KEY is not configured")
 
+    if observation_count < 1:
+        raise ValueError("observation_count must be positive")
+    # اطلب صفوفاً إضافية لأن FRED قد يعيد قيماً فارغة مثل "." ضمن الحدث اليومي.
+    api_limit = min(1000, max(2, observation_count * 3))
     payload = _get_json(
         FRED_OBSERVATIONS_URL,
         {
@@ -82,7 +86,7 @@ def fetch_fred(series_id):
             "api_key": api_key,
             "file_type": "json",
             "sort_order": "desc",
-            "limit": 2,
+            "limit": api_limit,
         },
     )
     if not isinstance(payload, dict):
@@ -92,6 +96,7 @@ def fetch_fred(series_id):
     if not isinstance(observations, list):
         raise DataSourceError("FRED response has no observations list")
 
+    valid_values = []
     for observation in observations:
         if not isinstance(observation, dict):
             continue
@@ -100,9 +105,15 @@ def fetch_fred(series_id):
             continue
         value = _positive_number(raw_value)
         if value is not None:
-            return value
+            valid_values.append(value)
+            if len(valid_values) == observation_count:
+                break
 
-    raise DataSourceError(f"FRED returned no valid observations for {series_id}")
+    if len(valid_values) < observation_count:
+        raise DataSourceError(
+            f"FRED returned fewer than {observation_count} valid observations for {series_id}"
+        )
+    return valid_values if observation_count > 1 else valid_values[0]
 
 
 def _date_string(value):
@@ -339,25 +350,48 @@ def fetch_and_save():
         indicator_sources = {}
         for data_key, (series_id, source_key) in FRED_INDICATORS.items():
             try:
-                indicator_values[data_key] = fetch_fred(series_id)
-                indicator_sources[source_key] = (
-                    "FRED — DTWEXBGS (المؤشر الاسمي الواسع)"
-                    if series_id == "DTWEXBGS"
-                    else "FRED"
-                )
-                print(f"Indicator updated from FRED: {series_id}.")
+                if series_id in ("DTWEXBGS", "NASDAQCOM"):
+                    # القيم مرتبة من الأحدث إلى الأقدم؛ العنصر السادس هو قبل 5 جلسات.
+                    values = fetch_fred(series_id, observation_count=6)
+                    latest_value = values[0]
+                    value_before_five_sessions = values[5]
+                    change_key = (
+                        "dxy_change" if series_id == "DTWEXBGS" else "sp500_change_5d"
+                    )
+                    change_value = latest_value / value_before_five_sessions - 1
+                    indicator_values[data_key] = latest_value
+                    indicator_values[change_key] = change_value
+
+                    if series_id == "DTWEXBGS":
+                        indicator_sources[source_key] = (
+                            "FRED — DTWEXBGS (المؤشر الاسمي الواسع)"
+                        )
+                        indicator_sources["dxy_change"] = (
+                            "FRED — DTWEXBGS (تغير 5 جلسات)"
+                        )
+                    else:
+                        # وفق طلب المستخدم، NASDAQCOM يحسب الحقل التوافقي sp500_change_5d.
+                        indicator_sources[source_key] = (
+                            "FRED — NASDAQCOM (ناسداك المركب؛ مصدر sp500_change_5d)"
+                        )
+                    print(
+                        f"Indicator updated from FRED: {series_id}; "
+                        f"{change_key}={change_value:.8f}."
+                    )
+                else:
+                    indicator_values[data_key] = fetch_fred(series_id)
+                    indicator_sources[source_key] = "FRED"
+                    print(f"Indicator updated from FRED: {series_id}.")
             except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
                 indicator_values[data_key] = INDICATOR_DEFAULTS[data_key]
-                indicator_sources[source_key] = (
-                    "احتياطي — تعذرت قراءة DTWEXBGS"
-                    if series_id == "DTWEXBGS"
-                    else "احتياطي"
-                )
+                indicator_sources[source_key] = f"احتياطي — تعذرت قراءة {series_id}"
+                if series_id == "DTWEXBGS":
+                    indicator_values["dxy_change"] = INDICATOR_DEFAULTS["dxy_change"]
+                    indicator_sources["dxy_change"] = "احتياطي — تعذرت قراءة DTWEXBGS"
+                elif series_id == "NASDAQCOM":
+                    indicator_values["sp500_change_5d"] = INDICATOR_DEFAULTS["sp500_change_5d"]
                 error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
                 print(f"FRED unavailable for {series_id}; using fallback ({error}).")
-
-        # dxy_change is consumed by the model but is not yet derived from FRED.
-        indicator_sources["dxy_change"] = "احتياطي — تغير 5 جلسات غير محسوب من FRED"
 
         data = _build_data(previous_data, gold_data)
         data.update(indicator_values)
