@@ -1,5 +1,3 @@
-import csv
-import io
 import json
 import math
 import os
@@ -10,6 +8,7 @@ import requests
 
 TWELVE_DATA_BASE = "https://api.twelvedata.com"
 XAUS_BASE = "https://xaus.com/api/v1"
+FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
 REQUEST_TIMEOUT = (5, 15)
 REQUEST_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
@@ -29,19 +28,11 @@ INDICATOR_DEFAULTS = {
     "volume_spike": 1.0,
 }
 SOURCE_KEYS = ("gold", "vix", "dxy", "nasdaq", "treasury")
-STOOQ_INDICATORS = {
-    "dxy_value": ("https://stooq.com/q/l/?s=^dxy&f=sd2t2ohlcv&h&e=csv", "dxy"),
-    "nasdaq_value": ("https://stooq.com/q/l/?s=^ndq&f=sd2t2ohlcv&h&e=csv", "nasdaq"),
-    "vix": ("https://stooq.com/q/l/?s=^vix&f=sd2t2ohlcv&h&e=csv", "vix"),
-    "treasury_yield": ("https://stooq.com/q/l/?s=10yusy.b&f=sd2t2ohlcv&h&e=csv", "treasury"),
-}
-CONVEXTRADE_INDICATORS = {
-    "vix": ("https://convextrade.com/api/public/metrics/vixcls", "vixcls", "vix"),
-    "treasury_yield": (
-        "https://convextrade.com/api/public/metrics/dgs10",
-        "dgs10",
-        "treasury",
-    ),
+FRED_INDICATORS = {
+    "dxy_value": ("DTWEXBGS", "dxy"),
+    "nasdaq_value": ("NASDAQCOM", "nasdaq"),
+    "vix": ("VIXCLS", "vix"),
+    "treasury_yield": ("DGS10", "treasury"),
 }
 
 
@@ -76,6 +67,42 @@ def _positive_number(value):
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) and number > 0 else None
+
+
+def fetch_fred(series_id):
+    """جلب أحدث قيمة صالحة لسلسلة FRED، مع تخطي المشاهدات الفارغة."""
+    api_key = os.environ.get("FRED_API_KEY", "").strip()
+    if not api_key:
+        raise DataSourceError("FRED_API_KEY is not configured")
+
+    payload = _get_json(
+        FRED_OBSERVATIONS_URL,
+        {
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "sort_order": "desc",
+            "limit": 2,
+        },
+    )
+    if not isinstance(payload, dict):
+        raise DataSourceError("FRED returned an unexpected response format")
+
+    observations = payload.get("observations")
+    if not isinstance(observations, list):
+        raise DataSourceError("FRED response has no observations list")
+
+    for observation in observations:
+        if not isinstance(observation, dict):
+            continue
+        raw_value = observation.get("value")
+        if raw_value is None or str(raw_value).strip() in ("", "."):
+            continue
+        value = _positive_number(raw_value)
+        if value is not None:
+            return value
+
+    raise DataSourceError(f"FRED returned no valid observations for {series_id}")
 
 
 def _date_string(value):
@@ -184,106 +211,6 @@ def fetch_twelve_data():
     except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
         print(f"Twelve Data failed: {exc}")
         return None, None
-
-
-def _fetch_stooq_close(url):
-    try:
-        response = requests.get(
-            url,
-            timeout=REQUEST_TIMEOUT,
-            headers=REQUEST_HEADERS,
-        )
-        response.raise_for_status()
-    except requests.HTTPError as exc:
-        status_code = getattr(getattr(exc, "response", None), "status_code", "unknown")
-        raise DataSourceError(f"HTTP {status_code}") from None
-    reader = csv.DictReader(io.StringIO(response.text.lstrip("\ufeff").strip()))
-    if not reader.fieldnames:
-        raise DataSourceError("Stooq returned an empty CSV")
-
-    close_column = next(
-        (name for name in reader.fieldnames if name.strip().strip('"').lower() == "close"),
-        None,
-    )
-    if close_column is None:
-        raise DataSourceError("Stooq CSV has no Close column")
-
-    rows = list(reader)
-    if not rows:
-        raise DataSourceError("Stooq CSV has no data rows")
-    close = _positive_number(rows[-1].get(close_column))
-    if close is None:
-        raise DataSourceError("Stooq returned an invalid Close value")
-    return close
-
-
-def fetch_stooq_macro():
-    """جلب DXY وناسداك وVIX وعائد 10 سنوات من نقاط Stooq بصيغة CSV."""
-    values = {}
-    sources = {}
-
-    for data_key, (url, source_key) in STOOQ_INDICATORS.items():
-        try:
-            values[data_key] = _fetch_stooq_close(url)
-            sources[source_key] = "Stooq"
-            print(f"Indicator updated from Stooq: {source_key}.")
-        except (DataSourceError, requests.RequestException, csv.Error, ValueError, TypeError) as exc:
-            values[data_key] = None
-            sources[source_key] = None
-            error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
-            print(f"Stooq unavailable for {source_key}; fallback will be used ({error}).")
-
-    return values, sources
-
-
-def _extract_metric_value(payload, metric_key):
-    """استخراج آخر قيمة رقمية من استجابات JSON عامة ومهيكلة."""
-    if isinstance(payload, dict):
-        preferred_keys = (metric_key, "value", "close", "price", "latest", "last")
-        lower_keys = {str(key).lower(): key for key in payload}
-        for preferred in preferred_keys:
-            actual_key = lower_keys.get(preferred.lower())
-            if actual_key is None:
-                continue
-            item = payload[actual_key]
-            value = _positive_number(item)
-            if value is not None:
-                return value
-            nested = _extract_metric_value(item, metric_key)
-            if nested is not None:
-                return nested
-
-        for container in ("observations", "data", "results", "values", "series"):
-            actual_key = lower_keys.get(container)
-            if actual_key is not None:
-                value = _extract_metric_value(payload[actual_key], metric_key)
-                if value is not None:
-                    return value
-        return None
-
-    if isinstance(payload, list):
-        rows = payload
-        if all(isinstance(row, dict) for row in rows):
-            rows = sorted(
-                rows,
-                key=lambda row: str(row.get("date", row.get("datetime", ""))),
-            )
-        for item in reversed(rows):
-            value = _extract_metric_value(item, metric_key)
-            if value is not None:
-                return value
-        return None
-
-    return _positive_number(payload)
-
-
-def fetch_convextrade_metric(url, metric_key):
-    """جلب قيمة احتياطية من واجهة ConvexTrade العامة."""
-    payload = _get_json(url)
-    value = _extract_metric_value(payload, metric_key)
-    if value is None:
-        raise DataSourceError("ConvexTrade response contains no valid metric value")
-    return value
 
 
 def fetch_xaus_api():
@@ -408,36 +335,18 @@ def fetch_and_save():
         return False
 
     try:
-        indicator_values, indicator_sources = fetch_stooq_macro()
-        for data_key, fallback_value in (
-            ("dxy_value", INDICATOR_DEFAULTS["dxy_value"]),
-            ("nasdaq_value", INDICATOR_DEFAULTS["nasdaq_value"]),
-            ("vix", INDICATOR_DEFAULTS["vix"]),
-            ("treasury_yield", INDICATOR_DEFAULTS["treasury_yield"]),
-        ):
-            if indicator_values.get(data_key) is not None:
-                continue
-
-            source_key = next(
-                source_key
-                for field, (_, source_key) in STOOQ_INDICATORS.items()
-                if field == data_key
-            )
-            convex_config = CONVEXTRADE_INDICATORS.get(data_key)
-            if convex_config:
-                url, metric_key, convex_source_key = convex_config
-                try:
-                    indicator_values[data_key] = fetch_convextrade_metric(url, metric_key)
-                    indicator_sources[convex_source_key] = "ConvexTrade"
-                    print(f"Indicator updated from ConvexTrade: {metric_key}.")
-                    continue
-                except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
-                    error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
-                    print(f"ConvexTrade unavailable for {metric_key}; using fallback ({error}).")
-
-            indicator_values[data_key] = fallback_value
-            indicator_sources[source_key] = f"⚠️ احتياطي — تعذر جلب {data_key} من المصادر"
-            print(f"Indicator using default fallback: {data_key}.")
+        indicator_values = {}
+        indicator_sources = {}
+        for data_key, (series_id, source_key) in FRED_INDICATORS.items():
+            try:
+                indicator_values[data_key] = fetch_fred(series_id)
+                indicator_sources[source_key] = "FRED"
+                print(f"Indicator updated from FRED: {series_id}.")
+            except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
+                indicator_values[data_key] = INDICATOR_DEFAULTS[data_key]
+                indicator_sources[source_key] = "احتياطي"
+                error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
+                print(f"FRED unavailable for {series_id}; using fallback ({error}).")
 
         data = _build_data(previous_data, gold_data)
         data.update(indicator_values)

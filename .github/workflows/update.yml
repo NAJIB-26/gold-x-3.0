@@ -30,6 +30,7 @@ jobs:
       - name: Run updater
         env:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
         run: python updater.py
 
       - name: Commit and push changes
