@@ -23,6 +23,12 @@ INDICATOR_DEFAULTS = {
     "volume_spike": 1.0,
 }
 SOURCE_KEYS = ("gold", "vix", "dxy", "nasdaq", "treasury")
+LIVE_INDICATORS = {
+    "dxy_value": ("DXY", 104.3, "dxy"),
+    "nasdaq_value": ("IXIC", 22000.0, "nasdaq"),
+    "vix": ("VIX", 20.0, "vix"),
+    "treasury_yield": ("US10Y", 4.92, "treasury"),
+}
 
 
 class DataSourceError(Exception):
@@ -162,6 +168,36 @@ def fetch_twelve_data():
         return None, None
 
 
+def fetch_twelve_indicators():
+    """جلب المؤشرات المطلوبة؛ فشل أي رمز يعيد قيمته الافتراضية فقط."""
+    api_key = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
+    values = {}
+    sources = {}
+
+    for data_key, (symbol, fallback_value, source_key) in LIVE_INDICATORS.items():
+        try:
+            if not api_key:
+                raise DataSourceError("TWELVE_DATA_API_KEY is not configured")
+
+            response = _get_json(
+                f"{TWELVE_DATA_BASE}/price",
+                {"symbol": symbol, "apikey": api_key},
+            )
+            value = _positive_number(response.get("price"))
+            if value is None:
+                raise DataSourceError("price endpoint returned no valid price")
+
+            values[data_key] = value
+            sources[source_key] = f"Twelve Data ({symbol})"
+            print(f"Indicator updated from Twelve Data: {symbol}.")
+        except (DataSourceError, requests.RequestException, ValueError, TypeError):
+            values[data_key] = fallback_value
+            sources[source_key] = f"⚠️ احتياطي — تعذر جلب {symbol} من Twelve Data"
+            print(f"Indicator unavailable: {symbol}; using its fallback value.")
+
+    return values, sources
+
+
 def fetch_xaus_api():
     """مصدر احتياطي بلا مفتاح باستخدام مسار XAUS الموثق للشموع اليومية."""
     try:
@@ -282,7 +318,10 @@ def fetch_and_save():
         return False
 
     try:
+        indicator_values, indicator_sources = fetch_twelve_indicators()
         data = _build_data(previous_data, gold_data)
+        data.update(indicator_values)
+        data["sources"].update(indicator_sources)
         _atomic_save(data, chart_data)
     except (OSError, TypeError, ValueError) as exc:
         print(f"CRITICAL: Could not save updated files: {type(exc).__name__}")
