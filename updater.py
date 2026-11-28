@@ -132,11 +132,13 @@ def fetch_and_save():
         "treasury": ("^TNX", "treasury_yield"),
     }
     histories = {}
+    fresh_ticker_count = 0
     for source, (ticker, value_key) in tickers.items():
         history = fetch_ticker(ticker)
         histories[source] = history
         closes = _valid_closes(history)
         if closes:
+            fresh_ticker_count += 1
             data[value_key] = closes[-1]
             data["sources"][source] = "Yahoo"
         elif _finite_number(previous.get(value_key)) is not None:
@@ -154,8 +156,11 @@ def fetch_and_save():
     if len(nasdaq_closes) >= 5:
         data["sp500_change_5d"] = nasdaq_closes[-1] / nasdaq_closes[-5] - 1
 
-    data["last_update"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    _write_json_atomically("data.json", data, indent=4)
+    if fresh_ticker_count:
+        data["last_update"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _write_json_atomically("data.json", data, indent=4)
+    else:
+        print("No fresh Yahoo ticker data; leaving data.json unchanged.")
 
     print("Fetching two years of daily chart data...")
     try:
