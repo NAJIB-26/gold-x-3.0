@@ -1,75 +1,300 @@
-import yfinance as yf
 import json
-from datetime import datetime
+import math
+import os
+import tempfile
+from datetime import datetime, timezone
 
-def fetch_ticker(ticker, period="5d", interval="1d"):
+import requests
+
+TWELVE_DATA_BASE = "https://api.twelvedata.com"
+XAUS_BASE = "https://xaus.com/api/v1"
+REQUEST_TIMEOUT = (5, 15)
+
+# قيم مساعدة فقط عند عدم وجود لقطة سابقة. ستظهر كمؤشرات احتياطية في التطبيق.
+INDICATOR_DEFAULTS = {
+    "dxy_value": 104.3,
+    "dxy_change": 0.0,
+    "nasdaq_value": 22000.0,
+    "sp500_change_5d": 0.0,
+    "vix": 20.0,
+    "treasury_yield": 4.92,
+    "gold_equity_corr": 0.45,
+    "gold_ai_correlation": 0.45,
+    "volume_spike": 1.0,
+}
+SOURCE_KEYS = ("gold", "vix", "dxy", "nasdaq", "treasury")
+
+
+class DataSourceError(Exception):
+    """خطأ مصدر بيانات برسالة آمنة لا تكشف مفاتيح API."""
+
+
+def _get_json(url, params=None):
     try:
-        data = yf.Ticker(ticker).history(period=period, interval=interval)
-        if not data.empty:
-            return data
-    except:
-        pass
-    return None
+        response = requests.get(
+            url,
+            params=params,
+            timeout=REQUEST_TIMEOUT,
+            headers={"User-Agent": "gold-x-3.0 data updater"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException as exc:
+        # تجنب طباعة عنوان الطلب، فقد يحتوي على مفتاح API ضمن query string.
+        raise DataSourceError(type(exc).__name__) from None
+    except ValueError:
+        raise DataSourceError("invalid JSON response") from None
+
+    if not isinstance(payload, dict):
+        raise DataSourceError("unexpected response format")
+    return payload
+
+
+def _positive_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _date_string(value):
+    """تحويل أوقات XAUS الرقمية أو النصية إلى صيغة يقبلها مخطط Streamlit."""
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        timestamp = float(value)
+        if abs(timestamp) > 100_000_000_000:
+            timestamp /= 1000.0
+        try:
+            return datetime.fromtimestamp(timestamp, tz=timezone.utc).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.date().isoformat()
+    except ValueError:
+        # Twelve Data daily bars are normally YYYY-MM-DD; retain that date only.
+        return text[:10] if len(text) >= 10 else None
+
+
+def _normalise_bars(points, date_key, open_key, high_key, low_key, close_key):
+    if not isinstance(points, list):
+        return None
+
+    rows = {}
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        date = _date_string(point.get(date_key))
+        open_price = _positive_number(point.get(open_key))
+        high_price = _positive_number(point.get(high_key))
+        low_price = _positive_number(point.get(low_key))
+        close_price = _positive_number(point.get(close_key))
+        if not date or None in (open_price, high_price, low_price, close_price):
+            continue
+        if low_price > min(open_price, close_price) or high_price < max(open_price, close_price):
+            continue
+        if low_price > high_price:
+            continue
+        rows[date] = (open_price, high_price, low_price, close_price)
+
+    if len(rows) < 2:
+        return None
+
+    dates = sorted(rows)
+    return {
+        "dates": dates,
+        "open": [round(rows[date][0], 6) for date in dates],
+        "high": [round(rows[date][1], 6) for date in dates],
+        "low": [round(rows[date][2], 6) for date in dates],
+        "close": [round(rows[date][3], 6) for date in dates],
+    }
+
+
+def fetch_twelve_data():
+    """جلب السعر والشموع اليومية من Twelve Data، أو الإرجاع دون تغيير الملفات."""
+    api_key = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
+    if not api_key:
+        print("Twelve Data skipped: TWELVE_DATA_API_KEY is not configured.")
+        return None, None
+
+    try:
+        chart_response = _get_json(
+            f"{TWELVE_DATA_BASE}/time_series",
+            {
+                "symbol": "XAU/USD",
+                "interval": "1day",
+                "outputsize": 500,
+                "order": "desc",
+                "apikey": api_key,
+            },
+        )
+        if chart_response.get("status") != "ok":
+            raise DataSourceError("time_series did not return status=ok")
+
+        chart_data = _normalise_bars(
+            chart_response.get("values"), "datetime", "open", "high", "low", "close"
+        )
+        if chart_data is None:
+            raise DataSourceError("time_series returned no valid OHLC bars")
+
+        price_response = _get_json(
+            f"{TWELVE_DATA_BASE}/price",
+            {"symbol": "XAU/USD", "apikey": api_key},
+        )
+        current_price = _positive_number(price_response.get("price"))
+        if current_price is None:
+            raise DataSourceError("price endpoint returned no valid price")
+
+        previous_close = chart_data["close"][-2]
+        price_change = current_price / previous_close - 1 if previous_close else 0.0
+        live_data = {
+            "current_price": current_price,
+            "price_change": price_change,
+            "source_name": "Twelve Data (XAU/USD)",
+        }
+        return live_data, chart_data
+    except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
+        print(f"Twelve Data failed: {exc}")
+        return None, None
+
+
+def fetch_xaus_api():
+    """مصدر احتياطي بلا مفتاح باستخدام مسار XAUS الموثق للشموع اليومية."""
+    try:
+        response = _get_json(
+            f"{XAUS_BASE}/chart",
+            {"symbol": "xau", "range": "2y", "interval": "1d"},
+        )
+        chart_data = _normalise_bars(
+            response.get("points"), "t", "o", "h", "l", "c"
+        )
+        if chart_data is None:
+            raise DataSourceError("chart endpoint returned no valid OHLC bars")
+
+        current_price = chart_data["close"][-1]
+        previous_close = chart_data["close"][-2]
+        price_change = current_price / previous_close - 1 if previous_close else 0.0
+        state = response.get("data_state")
+        state = state if isinstance(state, dict) else {}
+        is_stale = state.get("status") == "stale" or response.get("stale") is True
+        source_name = "⚠️ XAUS (بيانات مخزنة مؤقتًا)" if is_stale else "XAUS (XAU/USD)"
+        return {
+            "current_price": current_price,
+            "price_change": price_change,
+            "source_name": source_name,
+        }, chart_data
+    except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
+        print(f"XAUS failed: {exc}")
+        return None, None
+
+
+def _read_previous_data():
+    try:
+        with open("data.json", "r", encoding="utf-8") as file:
+            result = json.load(file)
+        return result if isinstance(result, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _build_data(previous_data, gold_data):
+    data = dict(previous_data)
+    sources = previous_data.get("sources")
+    sources = dict(sources) if isinstance(sources, dict) else {}
+
+    data["current_price"] = gold_data["current_price"]
+    data["price_change"] = gold_data["price_change"]
+    sources["gold"] = gold_data["source_name"]
+
+    # لا نستبدل المؤشرات الأخرى بأرقام ثابتة عند نجاح جلب الذهب فقط.
+    # نحتفظ بآخر قيمة سليمة ونبيّن بوضوح أنها ليست تحديثًا جديدًا.
+    for key, default_value in INDICATOR_DEFAULTS.items():
+        value = _positive_number(previous_data.get(key))
+        if value is None and key in ("dxy_change", "sp500_change_5d", "gold_equity_corr", "gold_ai_correlation"):
+            try:
+                candidate = float(previous_data.get(key))
+                value = candidate if math.isfinite(candidate) else None
+            except (TypeError, ValueError):
+                value = None
+        if value is None:
+            data[key] = default_value
+        else:
+            data[key] = value
+
+    for key in SOURCE_KEYS:
+        if key == "gold":
+            continue
+        old_source = str(sources.get(key, "")).strip()
+        if "احتياطي" not in old_source:
+            sources[key] = f"⚠️ احتياطي — آخر قيمة محفوظة{f' ({old_source})' if old_source else ''}"
+        else:
+            sources[key] = old_source
+
+    data["sources"] = sources
+    data["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    # منع قيم NaN أو Infinity القديمة من جعل ملف JSON غير صالح.
+    for key, value in list(data.items()):
+        if isinstance(value, float) and not math.isfinite(value):
+            data.pop(key)
+    return data
+
+
+def _atomic_save(data, chart_data):
+    """كتابة الملفات المؤقتة أولاً ثم استبدال الملفات الأصلية ذريًا."""
+    payloads = (("data.json", data), ("chart_data.json", chart_data))
+    temporary_files = []
+    try:
+        for destination, payload in payloads:
+            directory = os.path.dirname(os.path.abspath(destination))
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=directory,
+                prefix=f".{os.path.basename(destination)}.",
+                suffix=".tmp",
+                delete=False,
+            ) as file:
+                json.dump(payload, file, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                file.flush()
+                os.fsync(file.fileno())
+                temporary_files.append((file.name, destination))
+
+        for temporary_path, destination in temporary_files:
+            os.replace(temporary_path, destination)
+    finally:
+        for temporary_path, _ in temporary_files:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
 
 def fetch_and_save():
-    print("Fetching live data...")
-    data = {}
-    chart_data = {}
-    
-    # 1. جلب البيانات اللحظية (كما كان يفعل سابقاً)
+    print("Starting gold data update (Twelve Data -> XAUS fallback)...")
+    previous_data = _read_previous_data()
+
+    gold_data, chart_data = fetch_twelve_data()
+    if not gold_data or not chart_data:
+        print("Trying XAUS as the fallback gold data source...")
+        gold_data, chart_data = fetch_xaus_api()
+
+    if not gold_data or not chart_data:
+        print("CRITICAL: All gold data sources failed. Keeping existing JSON files unchanged.")
+        return False
+
     try:
-        gold_5d = fetch_ticker("GC=F", "5d", "1d")
-        dxy = fetch_ticker("DX-Y.NYB")
-        nasdaq = fetch_ticker("^IXIC")
-        vix = fetch_ticker("^VIX")
-        tnx = fetch_ticker("^TNX")
+        data = _build_data(previous_data, gold_data)
+        _atomic_save(data, chart_data)
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"CRITICAL: Could not save updated files: {type(exc).__name__}")
+        return False
 
-        if gold_5d is not None and len(gold_5d) > 1:
-            data['current_price'] = float(gold_5d['Close'].iloc[-1])
-            data['price_change'] = float((gold_5d['Close'].iloc[-1] / gold_5d['Close'].iloc[-2] - 1))
-        else:
-            data['current_price'] = 3628.0
-            data['price_change'] = 0.0
+    print(f"Files updated successfully. Gold source: {gold_data['source_name']}.")
+    return True
 
-        data['dxy_value'] = float(dxy['Close'].iloc[-1]) if dxy is not None else 104.3
-        data['dxy_change'] = float((dxy['Close'].iloc[-1] / dxy['Close'].iloc[-5] - 1)) if dxy is not None and len(dxy) >= 5 else 0.0
-        data['nasdaq_value'] = float(nasdaq['Close'].iloc[-1]) if nasdaq is not None else 22000.0
-        data['sp500_change_5d'] = float((nasdaq['Close'].iloc[-1] / nasdaq['Close'].iloc[-5] - 1)) if nasdaq is not None and len(nasdaq) >= 5 else 0.0
-        data['vix'] = float(vix['Close'].iloc[-1]) if vix is not None else 20.0
-        data['treasury_yield'] = float(tnx['Close'].iloc[-1]) if tnx is not None else 4.92
-        data['gold_equity_corr'] = 0.45
-        data['gold_ai_correlation'] = 0.45
-        data['volume_spike'] = 1.0
-        data['sources'] = {"gold": "Yahoo", "vix": "Yahoo", "dxy": "Yahoo", "nasdaq": "Yahoo", "treasury": "Yahoo"}
-    except Exception as e:
-        print(f"Error in live data: {e}")
-
-    # 2. جلب بيانات الشارت (التحليل الفني)
-    try:
-        print("Fetching chart data...")
-        # نجلب سنتين من البيانات اليومية (تكفي لرسم الشارت اليومي والأسبوعي والشهري)
-        gold_hist = fetch_ticker("GC=F", "2y", "1d")
-        if gold_hist is not None:
-            # تحويل التواريخ إلى نصوص لسهولة قراءتها في JSON
-            gold_hist.index = gold_hist.index.strftime("%Y-%m-%d")
-            chart_data = {
-                "dates": gold_hist.index.tolist(),
-                "open": gold_hist['Open'].round(2).tolist(),
-                "high": gold_hist['High'].round(2).tolist(),
-                "low": gold_hist['Low'].round(2).tolist(),
-                "close": gold_hist['Close'].round(2).tolist()
-            }
-    except Exception as e:
-        print(f"Error in chart data: {e}")
-
-    # حفظ الملفات
-    with open('data.json', 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
-    
-    with open('chart_data.json', 'w', encoding='utf-8') as f:
-        json.dump(chart_data, f, ensure_ascii=False)
-
-    print("Files updated successfully!")
 
 if __name__ == "__main__":
     fetch_and_save()
