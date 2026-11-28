@@ -185,15 +185,25 @@ def fetch_twelve_indicators():
             )
             value = _positive_number(response.get("price"))
             if value is None:
-                raise DataSourceError("price endpoint returned no valid price")
+                code = response.get("code")
+                message = response.get("message")
+                reason = f"API code {code}" if code is not None else "no valid price returned"
+                if isinstance(message, str) and message.strip():
+                    safe_message = " ".join(message.split())[:160]
+                    if api_key:
+                        safe_message = safe_message.replace(api_key, "[REDACTED]")
+                    reason = f"{reason}: {safe_message}"
+                raise DataSourceError(reason)
 
             values[data_key] = value
             sources[source_key] = f"Twelve Data ({symbol})"
             print(f"Indicator updated from Twelve Data: {symbol}.")
-        except (DataSourceError, requests.RequestException, ValueError, TypeError):
+        except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
             values[data_key] = fallback_value
             sources[source_key] = f"⚠️ احتياطي — تعذر جلب {symbol} من Twelve Data"
-            print(f"Indicator unavailable: {symbol}; using its fallback value.")
+            reason = str(exc).replace(api_key, "[REDACTED]") if api_key else str(exc)
+            reason = " ".join(reason.split())[:200] or type(exc).__name__
+            print(f"Indicator unavailable: {symbol}; using its fallback value. Reason: {reason}")
 
     return values, sources
 
