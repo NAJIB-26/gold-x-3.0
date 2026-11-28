@@ -11,6 +11,10 @@ import requests
 TWELVE_DATA_BASE = "https://api.twelvedata.com"
 XAUS_BASE = "https://xaus.com/api/v1"
 REQUEST_TIMEOUT = (5, 15)
+REQUEST_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/csv, */*",
+}
 
 # قيم مساعدة فقط عند عدم وجود لقطة سابقة. ستظهر كمؤشرات احتياطية في التطبيق.
 INDICATOR_DEFAULTS = {
@@ -51,18 +55,18 @@ def _get_json(url, params=None):
             url,
             params=params,
             timeout=REQUEST_TIMEOUT,
-            headers={"User-Agent": "gold-x-3.0 data updater"},
+            headers=REQUEST_HEADERS,
         )
         response.raise_for_status()
         payload = response.json()
+    except requests.HTTPError as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", "unknown")
+        raise DataSourceError(f"HTTP {status_code}") from None
     except requests.RequestException as exc:
         # تجنب طباعة عنوان الطلب، فقد يحتوي على مفتاح API ضمن query string.
         raise DataSourceError(type(exc).__name__) from None
     except ValueError:
         raise DataSourceError("invalid JSON response") from None
-
-    if not isinstance(payload, dict):
-        raise DataSourceError("unexpected response format")
     return payload
 
 
@@ -148,6 +152,8 @@ def fetch_twelve_data():
                 "apikey": api_key,
             },
         )
+        if not isinstance(chart_response, dict):
+            raise DataSourceError("time_series returned an unexpected response format")
         if chart_response.get("status") != "ok":
             raise DataSourceError("time_series did not return status=ok")
 
@@ -161,6 +167,8 @@ def fetch_twelve_data():
             f"{TWELVE_DATA_BASE}/price",
             {"symbol": "XAU/USD", "apikey": api_key},
         )
+        if not isinstance(price_response, dict):
+            raise DataSourceError("price endpoint returned an unexpected response format")
         current_price = _positive_number(price_response.get("price"))
         if current_price is None:
             raise DataSourceError("price endpoint returned no valid price")
@@ -179,12 +187,16 @@ def fetch_twelve_data():
 
 
 def _fetch_stooq_close(url):
-    response = requests.get(
-        url,
-        timeout=REQUEST_TIMEOUT,
-        headers={"User-Agent": "gold-x-3.0 data updater"},
-    )
-    response.raise_for_status()
+    try:
+        response = requests.get(
+            url,
+            timeout=REQUEST_TIMEOUT,
+            headers=REQUEST_HEADERS,
+        )
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", "unknown")
+        raise DataSourceError(f"HTTP {status_code}") from None
     reader = csv.DictReader(io.StringIO(response.text.lstrip("\ufeff").strip()))
     if not reader.fieldnames:
         raise DataSourceError("Stooq returned an empty CSV")
@@ -218,7 +230,8 @@ def fetch_stooq_macro():
         except (DataSourceError, requests.RequestException, csv.Error, ValueError, TypeError) as exc:
             values[data_key] = None
             sources[source_key] = None
-            print(f"Stooq unavailable for {source_key}; fallback will be used ({type(exc).__name__}).")
+            error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
+            print(f"Stooq unavailable for {source_key}; fallback will be used ({error}).")
 
     return values, sources
 
@@ -280,6 +293,8 @@ def fetch_xaus_api():
             f"{XAUS_BASE}/chart",
             {"symbol": "xau", "range": "2y", "interval": "1d"},
         )
+        if not isinstance(response, dict):
+            raise DataSourceError("chart endpoint returned an unexpected response format")
         chart_data = _normalise_bars(
             response.get("points"), "t", "o", "h", "l", "c"
         )
@@ -417,7 +432,8 @@ def fetch_and_save():
                     print(f"Indicator updated from ConvexTrade: {metric_key}.")
                     continue
                 except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
-                    print(f"ConvexTrade unavailable for {metric_key}; using fallback ({type(exc).__name__}).")
+                    error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
+                    print(f"ConvexTrade unavailable for {metric_key}; using fallback ({error}).")
 
             indicator_values[data_key] = fallback_value
             indicator_sources[source_key] = f"⚠️ احتياطي — تعذر جلب {data_key} من المصادر"
