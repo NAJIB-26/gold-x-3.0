@@ -228,11 +228,7 @@ def _build_data(previous_data, gold_data):
     for key in SOURCE_KEYS:
         if key == "gold":
             continue
-        old_source = str(sources.get(key, "")).strip()
-        if "احتياطي" not in old_source:
-            sources[key] = f"⚠️ احتياطي — آخر قيمة محفوظة{f' ({old_source})' if old_source else ''}"
-        else:
-            sources[key] = old_source
+        sources[key] = "⚠️ احتياطي — قيمة محفوظة مسبقًا، وقد تكون افتراضية"
 
     data["sources"] = sources
     data["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -297,4 +293,5 @@ def fetch_and_save():
 
 
 if __name__ == "__main__":
-    fetch_and_save()
+    if not fetch_and_save():
+        raise SystemExit(1)
