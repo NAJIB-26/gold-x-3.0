@@ -140,7 +140,9 @@ def fetch_and_save():
             data[value_key] = closes[-1]
             data["sources"][source] = "Yahoo"
         elif _finite_number(previous.get(value_key)) is not None:
-            data["sources"][source] = "آخر بيانات محفوظة"
+            data["sources"][source] = "آخر بيانات محفوظة (احتياطي)"
+        else:
+            data["sources"][source] = "احتياطي"
 
     gold_closes = _valid_closes(histories.get("gold"))
     if len(gold_closes) >= 2:
