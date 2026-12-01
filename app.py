@@ -6,6 +6,7 @@ import streamlit as st
 import plotly.graph_objects as go
 import requests
 import pandas as pd
+from datetime import datetime, timezone
 from data_fetcher import fetch_all_data
 from model import gold_x_model
 from news_fetcher import get_news, is_live, FEEDS
@@ -53,6 +54,67 @@ def get_historical_data(timeframe="يومي (1D)"):
         return df if not df.empty else None
     except Exception:
         return None
+
+
+DATA_STALE_AFTER_SECONDS = 2 * 60 * 60
+
+
+def _parse_updated_at(value):
+    """Parse the UTC timestamp published with the data snapshot."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _format_update_age(value):
+    updated_at = _parse_updated_at(value)
+    if updated_at is None:
+        return "وقت التحديث غير متاح", True
+
+    age_seconds = max(0, (datetime.now(timezone.utc) - updated_at).total_seconds())
+    if age_seconds < 60:
+        age_text = "الآن"
+    elif age_seconds < 3600:
+        minutes = int(age_seconds // 60)
+        age_text = "منذ دقيقة" if minutes == 1 else "منذ دقيقتين" if minutes == 2 else f"منذ {minutes} دقيقة"
+    elif age_seconds < 86400:
+        hours = int(age_seconds // 3600)
+        age_text = "منذ ساعة" if hours == 1 else "منذ ساعتين" if hours == 2 else f"منذ {hours} ساعة"
+    else:
+        days = int(age_seconds // 86400)
+        age_text = "منذ يوم" if days == 1 else "منذ يومين" if days == 2 else f"منذ {days} يومًا"
+
+    is_stale = age_seconds > DATA_STALE_AFTER_SECONDS
+    absolute_time = updated_at.strftime("%Y-%m-%d %H:%M UTC")
+    freshness = " · بيانات متأخرة" if is_stale else ""
+    return f"{age_text} ({absolute_time}){freshness}", is_stale
+
+
+def _source_status(source, data_is_stale):
+    source_text = str(source or "").lower()
+    if "احتياطي" in source_text or "fallback" in source_text or "غير محدد" in source_text:
+        return "🔴", "قيمة احتياطية"
+    if data_is_stale or "متأخر" in source_text or "مخزنة مؤقتًا" in source_text:
+        return "🟡", "متأخر"
+    return "🟢", "محدّث"
+
+
+def _neutral_recommendation(recommendation):
+    """Render the model output as a directional signal, not investment advice."""
+    text = str(recommendation or "")
+    if any(term in text for term in ("لا تشتر", "بيع قسري", "لا تشترِ")):
+        return "📉 يميل النموذج إلى الانخفاض"
+    if "شراء" in text:
+        return "📈 يميل النموذج إلى الارتفاع"
+    if "انتظار" in text or "حياد" in text:
+        return "⏸️ حياد / انتظار"
+    return text
 
 
 # ═══════════════════════════════════════════════════
@@ -112,6 +174,7 @@ st.markdown("""
     .metric-value { color: #FFFFFF; font-size: 2rem; font-weight: 900; }
     .metric-delta-pos { color: #00E676; font-size: 1rem; font-weight: 700; }
     .metric-delta-neg { color: #FF5252; font-size: 1rem; font-weight: 700; }
+    .metric-meta { color: #AAB3CE; font-size: 0.78rem; line-height: 1.5; margin-top: 0.2rem; }
     
     .recommendation-card {
         background: linear-gradient(135deg, #1a1f3a 0%, #0f1429 100%);
@@ -213,6 +276,7 @@ with st.spinner("⏳ جاري جلب البيانات والأخبار..."):
         st.stop()
 
 result = gold_x_model(data)
+last_update_text, data_is_stale = _format_update_age(data.get("updated_at"))
 
 
 # ═══════════════════════════════════════════════════
@@ -231,8 +295,8 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 # TAB 1: النموذج والتوقع
 # ═════════════════════════════════════════════════════
 with tab1:
-    # ─── البطاقات الأربع ───
-    col1, col2, col3, col4 = st.columns(4)
+    # ─── بطاقات السعر والتوقع وقوة الإشارة ───
+    col1, col2, col3 = st.columns(3)
 
     with col1:
         st.markdown(f"""
@@ -251,6 +315,8 @@ with tab1:
             <div class="metric-label">🎯 السعر المتوقع</div>
             <div class="metric-value">${result['predicted_price']:,.0f}</div>
             <div class="{dc}">{result['change_pct']:+.2f}%</div>
+            <div class="metric-meta">خلال 5 جلسات تداول</div>
+            <div class="metric-meta">آخر تحديث: {last_update_text}</div>
         </div>""", unsafe_allow_html=True)
 
     with col3:
@@ -258,19 +324,9 @@ with tab1:
         color = "#00E676" if conf > 6 else "#FFC107" if conf > 3 else "#FF5252"
         st.markdown(f"""
         <div class="metric-card">
-            <div class="metric-label">💪 درجة الثقة</div>
+            <div class="metric-label">💪 قوة الإشارة (Signal Strength)</div>
             <div class="metric-value" style="color:{color}">{conf:.1f}/10</div>
-            <div style="color:#8892B0;font-size:0.85rem">حسب النموذج</div>
-        </div>""", unsafe_allow_html=True)
-
-    with col4:
-        stag = result['stagflation_probability']
-        color = "#00E676" if stag < 40 else "#FFC107" if stag < 70 else "#FF5252"
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-label">📊 الركود التضخمي</div>
-            <div class="metric-value" style="color:{color}">{stag}%</div>
-            <div style="color:#8892B0;font-size:0.85rem">احتمالية</div>
+            <div class="metric-meta">مقياس داخلي من 10، وليس ضماناً للدقة</div>
         </div>""", unsafe_allow_html=True)
 
     st.markdown("<hr>", unsafe_allow_html=True)
@@ -293,9 +349,10 @@ with tab1:
         </div>""", unsafe_allow_html=True)
 
     with col_right:
+        neutral_recommendation = _neutral_recommendation(result['recommendation'])
         st.markdown(f"""
-        <div style="color:#8892B0;font-size:0.9rem;margin-bottom:0.5rem">التوصية النموذجية</div>
-        <div class="recommendation-card">{result['recommendation']}</div>
+        <div style="color:#8892B0;font-size:0.9rem;margin-bottom:0.5rem">اتجاه النموذج — إشارة معلوماتية وليست توصية استثمارية</div>
+        <div class="recommendation-card">{neutral_recommendation}</div>
         """, unsafe_allow_html=True)
 
     st.markdown("<hr>", unsafe_allow_html=True)
@@ -320,6 +377,10 @@ with tab1:
                 st.warning(w)
         else:
             st.success("✅ لا توجد إنذارات حالياً")
+
+    with st.expander("📊 مؤشر إضافي: الركود التضخمي (تقدير غير حي)"):
+        st.metric("القيمة الحالية", f"{result['stagflation_probability']}%")
+        st.caption("هذا مؤشر تقديري يعتمد في الإصدار الحالي على مدخلات افتراضية/ثابتة، وليس احتمالاً إحصائياً أو قراءة اقتصادية مباشرة.")
 
     st.markdown("<hr>", unsafe_allow_html=True)
 
@@ -363,6 +424,16 @@ with tab1:
                 x=df_chart.index, y=df_chart["MA200"],
                 line=dict(color="#2196F3", width=1.5), name="متوسط 200",
             ))
+
+        forecast_date = df_chart.index[-1] + pd.offsets.BDay(5)
+        fig_chart.add_trace(go.Scatter(
+            x=[forecast_date],
+            y=[result["predicted_price"]],
+            mode="markers",
+            marker=dict(symbol="star", size=18, color="#FFD700", line=dict(color="#FFFFFF", width=1)),
+            name="توقع النموذج (5 جلسات)",
+            hovertemplate="توقع النموذج بعد 5 جلسات<br>%{x|%Y-%m-%d}<br>$%{y:,.2f}<extra></extra>",
+        ))
 
         fig_chart.update_layout(
             template="plotly_dark",
@@ -481,44 +552,32 @@ with tab1:
         </div>
         """, unsafe_allow_html=True)
 
-    # 6. درجة الثقة
-    with st.expander("💪 درجة الثقة — القيمة الحالية: " + f"{result['confidence']:.1f}/10"):
+    # 6. قوة الإشارة
+    with st.expander("💪 قوة الإشارة (Signal Strength) — القيمة الحالية: " + f"{result['confidence']:.1f}/10"):
         st.markdown(f"""
         <div class="explainer-box">
-        <strong>ما هي؟</strong> مدى ثقة النموذج في توقعه. كلما زادت، زادت موثوقية التوقع.<br><br>
+        <strong>ما هي؟</strong> مقياس داخلي من 10 لحجم الإشارة التي ينتجها النموذج، وليس احتمالاً إحصائياً أو ضماناً للدقة.<br><br>
         <strong>لماذا تنخفض؟</strong><br>
         • في حالة CRISIS، تنخفض الثقة تلقائياً لأن السوق غير عقلاني.<br>
         • إذا كان التغير المتوقع صغيراً (مثلاً 0.5%)، تنخفض الثقة.<br><br>
         <strong>المستويات:</strong><br>
-        • <strong>0-3:</strong> ثقة منخفضة — لا تعتمد على التوقع.<br>
-        • <strong>4-6:</strong> ثقة متوسطة — استخدمه كإشارة مساعدة.<br>
-        • <strong>7-10:</strong> ثقة عالية — إشارة قوية.<br><br>
-        <strong>القيمة الحالية ({result['confidence']:.1f}/10):</strong> 
-        {'🟢 عالية' if result['confidence'] > 6 else 
+        • <strong>0-3:</strong> قوة إشارة منخفضة.<br>
+        • <strong>4-6:</strong> قوة إشارة متوسطة.<br>
+        • <strong>7-10:</strong> قوة إشارة مرتفعة.<br><br>
+        <strong>القيمة الحالية ({result['confidence']:.1f}/10):</strong>
+        {'🟢 مرتفعة' if result['confidence'] > 6 else
          '🟡 متوسطة' if result['confidence'] > 3 else 
          '🔴 منخفضة'}
         </div>
         """, unsafe_allow_html=True)
 
     # 7. الركود التضخمي
-    with st.expander("📊 احتمالية الركود التضخمي — القيمة الحالية: " + f"{result['stagflation_probability']}%"):
+    with st.expander("📊 مؤشر الركود التضخمي — تقدير غير حي: " + f"{result['stagflation_probability']}%"):
         st.markdown(f"""
         <div class="explainer-box">
-        <strong>ما هو؟</strong> الركود التضخمي هو أسوأ سيناريو اقتصادي: تضخم مرتفع + نمو بطيء + بطالة مرتفعة.<br><br>
-        <strong>كيف يُحسب؟</strong> يعتمد على 5 عوامل:<br>
-        • التضخم الأساسي (فوق 3%؟)<br>
-        • نمو GDP (تحت 1%؟)<br>
-        • قاعدة ساهم للبطالة (0.5%+)<br>
-        • الفائدة الحقيقية (فوق 1.5%؟)<br>
-        • صدمة النفط (فوق 120$؟)<br><br>
-        <strong>المستويات:</strong><br>
-        • <strong>0-40%:</strong> منخفض — الاقتصاد ينمو.<br>
-        • <strong>40-70%:</strong> متوسط — بدأت علامات التباطؤ.<br>
-        • <strong>70-100%:</strong> مرتفع — ركود تضخمي وشيك.<br><br>
-        <strong>القيمة الحالية ({result['stagflation_probability']}%):</strong> 
-        {'🔴 مرتفع — استعد لسيناريو الأزمة' if result['stagflation_probability'] > 70 else 
-         '🟠 متوسط — راقب البيانات' if result['stagflation_probability'] > 40 else 
-         '🟢 منخفض — الاقتصاد متماسك'}
+        <strong>ما هو؟</strong> مقياس استكشافي يجمع مؤشرات مرتبطة بالتضخم والنمو والبطالة والفائدة والنفط.<br><br>
+        <strong>حدود القراءة:</strong> القيم التي تدخل في هذا المؤشر ثابتة/افتراضية في الإصدار الحالي، لذلك لا تمثل بيانات اقتصادية حية ولا احتمالاً إحصائياً لحدوث الركود التضخمي. عُرض هنا بحجم ثانوي لهذا السبب.<br><br>
+        <strong>القيمة الحالية ({result['stagflation_probability']}%):</strong> تُعرض كقيمة المؤشر فقط، ولا ينبغي تفسيرها كتوقع مؤكد.
         </div>
         """, unsafe_allow_html=True)
 
@@ -605,14 +664,15 @@ with tab5:
 with st.sidebar:
     st.markdown("## 📚 مصادر البيانات")
     sources = data['sources']
+    _, sources_are_stale = _format_update_age(data.get("updated_at"))
     for key, label in [('gold','🥇 الذهب'), ('vix','📊 VIX'),
                         ('dxy','💵 الدولار الواسع DTWEXBGS'),
                         ('dxy_change','📉 تغير الدولار 5 جلسات'),
                         ('nasdaq','📈 ناسداك'),
                         ('treasury','🏛️ السندات')]:
         source = str(sources.get(key, "⚠️ احتياطي — مصدر غير محدد"))
-        icon = "✅" if "احتياطي" not in source else "⚠️"
-        st.markdown(f"{icon} **{label}:** {source}")
+        icon, status_label = _source_status(source, sources_are_stale)
+        st.markdown(f"{icon} **{label} — {status_label}:** {source}")
     
     st.markdown("---")
     st.markdown("## 📊 المؤشرات الحية")
