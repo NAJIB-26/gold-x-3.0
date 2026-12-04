@@ -6,12 +6,13 @@ import requests
 import streamlit as st
 
 
-@st.cache_data(ttl=30)
+# Cache a single snapshot for 30 minutes to limit network traffic and memory use.
+@st.cache_data(ttl=1800, max_entries=1)
 def fetch_all_data():
     """Fetch the latest published market snapshot from the repository."""
     try:
-        # Bypass intermediary raw-file caches; Streamlit itself caches for 30 seconds.
-        cache_buster = int(time.time() // 30)
+        # Change the URL cache key every 30 minutes to avoid stale intermediary copies.
+        cache_buster = int(time.time() // 1800)
         url = (
             "https://raw.githubusercontent.com/NAJIB-26/gold-x-3.0/main/data.json"
             f"?v={cache_buster}"
