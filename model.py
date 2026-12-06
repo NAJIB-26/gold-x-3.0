@@ -1,6 +1,84 @@
 """نموذج GOLD-X 3.0"""
+import math
 import numpy as np
 from enum import Enum
+
+# المدخلات الخمسة عشر التي يقرؤها النموذج في gold_x_model.
+MODEL_INPUTS = (
+    "vix", "sp500_change_5d", "gold_equity_corr", "algo_intensity",
+    "open_interest_ratio", "dxy_change", "tip_change", "cpi_change",
+    "fed_stance", "volume_spike", "etf_outflow_ratio", "ai_bubble_score",
+    "ai_earnings_surprise", "ipo_sentiment", "gold_ai_correlation",
+)
+
+# المدخلات التي تُقرأ حالياً من مصدر حي. ما عداها قيم محايدة (لا تُسجّل أي نقاط ولا تحرّك التوقع).
+DEFAULT_LIVE_INPUTS = ("vix", "dxy_change", "sp500_change_5d")
+
+# قيم محايدة للمدخلات التي لا يوجد لها مصدر بيانات حي بعد.
+NEUTRAL_INPUTS = {
+    "tip_change": 0.0,
+    "cpi_change": 0.0,
+    "fed_stance": 0.0,
+    "algo_intensity": 0.0,
+    "open_interest_ratio": 1.0,
+    "etf_outflow_ratio": 0.0,
+    "ai_bubble_score": 0.0,
+    "ai_earnings_surprise": 0.0,
+    "ipo_sentiment": 0.0,
+    "volume_spike": 1.0,
+    "gold_ai_correlation": 0.0,
+    "gold_equity_corr": 0.0,
+}
+
+# fed_stance رقم بلا مقياس في [-1, 1]، بينما بقية مدخلات النموذج الاقتصادي نسب كسرية
+# (مثل 0.0037 = 0.37%). هذا المعامل يحوّله إلى نسبة كسرية ليبقى أثره أقصاه 0.15%.
+FED_STANCE_SCALE = 0.01
+
+
+def _source_is_live(source):
+    text = str(source or "").strip().lower()
+    if not text:
+        return False
+    return not any(term in text for term in ("احتياطي", "fallback", "غير محدد", "غير محسوب"))
+
+
+def prepare_model_inputs(data):
+    """يجهّز مدخلات النموذج: يحدد المدخلات الحية ويضع قيماً محايدة لغير الحية.
+
+    لا يكتب أي ثابت افتراضي يحرّك التوقع. الارتباط بالأسهم يُعدّ حياً فقط إذا حسبه
+    updater.py وأشار إلى ذلك في data['sources']['gold_equity_corr'] بكلمة «محسوب».
+    """
+    data = dict(data)
+    sources = data.get("sources")
+    sources = dict(sources) if isinstance(sources, dict) else {}
+    data["sources"] = sources
+
+    live = []
+    if _source_is_live(sources.get("vix")):
+        live.append("vix")
+    if _source_is_live(sources.get("dxy_change")):
+        live.append("dxy_change")
+    if _source_is_live(sources.get("nasdaq")):
+        live.append("sp500_change_5d")
+
+    corr = data.get("gold_equity_corr")
+    corr_live = (
+        str(sources.get("gold_equity_corr", "")).startswith("محسوب")
+        and isinstance(corr, (int, float))
+        and math.isfinite(corr)
+        and -1.0 <= corr <= 1.0
+    )
+
+    for key, value in NEUTRAL_INPUTS.items():
+        if key == "gold_equity_corr" and corr_live:
+            continue
+        data[key] = value
+    if corr_live:
+        live.append("gold_equity_corr")
+
+    data["live_inputs"] = live
+    data["corr_is_live"] = corr_live
+    return data
 
 
 class MarketRegime(Enum):
@@ -40,7 +118,8 @@ def economic_model(dxy_change, tip_change, cpi_change, fed_stance, regime):
         MarketRegime.CRISIS:  {'dxy': -0.30, 'tip': -0.40, 'cpi': 0.30, 'fed': 0.05},
     }[regime]
     return (betas['dxy'] * dxy_change + betas['tip'] * tip_change +
-            betas['cpi'] * cpi_change + betas['fed'] * fed_stance)
+            betas['cpi'] * cpi_change +
+            betas['fed'] * fed_stance * FED_STANCE_SCALE)
 
 
 def flow_model(open_interest_ratio, volume_spike, etf_outflow_ratio, regime):
@@ -139,7 +218,13 @@ def gold_x_model(data):
     penalty = {MarketRegime.NORMAL: 0, MarketRegime.STRESS: 1.5,
                MarketRegime.CRISIS: 3.0}[regime]
     confidence = min(10, base_conf + penalty)
-    
+
+    # لا تتجاوز قوة الإشارة نسبة المدخلات الحية من إجمالي مدخلات النموذج،
+    # حتى لا تبدو إشارة مبنية على قيم ثابتة وكأنها قوية.
+    live_inputs = set(data.get('live_inputs', DEFAULT_LIVE_INPUTS)) & set(MODEL_INPUTS)
+    coverage = len(live_inputs) / len(MODEL_INPUTS)
+    confidence = min(confidence, 10 * coverage)
+
     if radar['status'] == "CRITICAL":
         rec = "⛔ لا تشترِ. بيع قسري نشط. انتظر 48-72 ساعة."
     elif change > 0.02 and confidence > 5:
@@ -152,6 +237,8 @@ def gold_x_model(data):
     return {
         'regime': regime.value, 'change_pct': change * 100,
         'predicted_price': predicted, 'confidence': confidence,
+        'coverage': coverage, 'live_inputs_count': len(live_inputs),
+        'model_inputs_count': len(MODEL_INPUTS),
         'recommendation': rec, 'radar': radar, 'warnings': warnings,
         'stagflation_probability': stagflation_index(),
         'breakdown': {'economic': round(econ, 4), 'flow': round(flow, 4),

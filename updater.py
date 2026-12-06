@@ -2,7 +2,7 @@ import json
 import math
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timedelta, timezone
 
 import requests
 
@@ -23,10 +23,13 @@ INDICATOR_DEFAULTS = {
     "sp500_change_5d": 0.0,
     "vix": 20.0,
     "treasury_yield": 4.92,
-    "gold_equity_corr": 0.45,
-    "gold_ai_correlation": 0.45,
+    "gold_equity_corr": 0.0,
+    "gold_ai_correlation": 0.0,
     "volume_spike": 1.0,
 }
+# نافذة حساب الارتباط (عدد الجلسات) والحد الأدنى من العوائد المشتركة لقبول النتيجة.
+CORRELATION_WINDOW = 60
+MIN_CORRELATION_RETURNS = 30
 SOURCE_KEYS = ("gold", "vix", "dxy", "nasdaq", "treasury")
 FRED_INDICATORS = {
     "dxy_value": ("DTWEXBGS", "dxy"),
@@ -69,8 +72,8 @@ def _positive_number(value):
     return number if math.isfinite(number) and number > 0 else None
 
 
-def fetch_fred(series_id, observation_count=1):
-    """جلب أحدث عدد مطلوب من القراءات الصالحة، مع تخطي المشاهدات الفارغة."""
+def _fred_observations(series_id, observation_count=1):
+    """أحدث (تاريخ، قيمة) صالحة من FRED، الأحدث أولاً، مع تخطي المشاهدات الفارغة."""
     api_key = os.environ.get("FRED_API_KEY", "").strip()
     if not api_key:
         raise DataSourceError("FRED_API_KEY is not configured")
@@ -105,7 +108,7 @@ def fetch_fred(series_id, observation_count=1):
             continue
         value = _positive_number(raw_value)
         if value is not None:
-            valid_values.append(value)
+            valid_values.append((str(observation.get("date") or ""), value))
             if len(valid_values) == observation_count:
                 break
 
@@ -113,7 +116,58 @@ def fetch_fred(series_id, observation_count=1):
         raise DataSourceError(
             f"FRED returned fewer than {observation_count} valid observations for {series_id}"
         )
-    return valid_values if observation_count > 1 else valid_values[0]
+    return valid_values
+
+
+def fetch_fred(series_id, observation_count=1):
+    """جلب أحدث عدد مطلوب من القراءات الصالحة، مع تخطي المشاهدات الفارغة."""
+    values = [value for _, value in _fred_observations(series_id, observation_count)]
+    return values if observation_count > 1 else values[0]
+
+
+def fetch_fred_series(series_id, observation_count):
+    """آخر القراءات الصالحة مع تواريخها، مرتبة من الأقدم إلى الأحدث."""
+    return list(reversed(_fred_observations(series_id, observation_count)))
+
+
+def _pearson(xs, ys):
+    count = len(xs)
+    if count < 2 or count != len(ys):
+        return None
+    mean_x = sum(xs) / count
+    mean_y = sum(ys) / count
+    var_x = sum((x - mean_x) ** 2 for x in xs)
+    var_y = sum((y - mean_y) ** 2 for y in ys)
+    if var_x <= 0 or var_y <= 0:
+        return None
+    covariance = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    result = covariance / math.sqrt(var_x * var_y)
+    return result if math.isfinite(result) else None
+
+
+def compute_return_correlation(gold_chart, other_series, window=CORRELATION_WINDOW):
+    """ارتباط بيرسون بين العوائد اللوغاريتمية للذهب وسلسلة أخرى على التواريخ المشتركة.
+
+    gold_chart: قاموس الشموع (dates, close). other_series: قائمة (تاريخ، قيمة).
+    تُحسب العوائد بين التواريخ المشتركة المتتالية فقط، فتتوافق الفترة لدى السلسلتين.
+    يعيد None إذا لم تتوفر بيانات كافية.
+    """
+    gold = dict(zip(gold_chart.get("dates", []), gold_chart.get("close", [])))
+    other = {day: value for day, value in other_series if day}
+    common = sorted(set(gold) & set(other))
+
+    gold_returns, other_returns = [], []
+    for previous, current in zip(common, common[1:]):
+        if min(gold[previous], gold[current], other[previous], other[current]) <= 0:
+            continue
+        gold_returns.append(math.log(gold[current] / gold[previous]))
+        other_returns.append(math.log(other[current] / other[previous]))
+
+    gold_returns = gold_returns[-window:]
+    other_returns = other_returns[-window:]
+    if len(gold_returns) < MIN_CORRELATION_RETURNS:
+        return None
+    return _pearson(gold_returns, other_returns)
 
 
 def _date_string(value):
@@ -138,6 +192,40 @@ def _date_string(value):
         return text[:10] if len(text) >= 10 else None
 
 
+def _merge_weekend_rows(rows):
+    """دمج شموع السبت والأحد في آخر يوم عمل سابق (الجمعة).
+
+    السوق لا يعمل جلسات حقيقية في العطلة، فتظهر شموع شبه ثابتة تُفسد المتوسطات وعدّ
+    «5 جلسات». الدمج يحافظ على بيانات العطلة (أعلى/أدنى/إغلاق) دون جلسات وهمية.
+    """
+    merged = {}
+    for day in sorted(rows):
+        row = rows[day]
+        try:
+            parsed = date_type.fromisoformat(day)
+        except ValueError:
+            merged[day] = row
+            continue
+
+        target = day
+        if parsed.weekday() >= 5:
+            target = (parsed - timedelta(days=parsed.weekday() - 4)).isoformat()
+
+        if target == day:
+            merged[day] = row
+        elif target in merged:
+            open_price, high_price, low_price, _ = merged[target]
+            merged[target] = (
+                open_price,
+                max(high_price, row[1]),
+                min(low_price, row[2]),
+                row[3],
+            )
+        else:
+            merged[target] = row
+    return merged
+
+
 def _normalise_bars(points, date_key, open_key, high_key, low_key, close_key):
     if not isinstance(points, list):
         return None
@@ -159,6 +247,7 @@ def _normalise_bars(points, date_key, open_key, high_key, low_key, close_key):
             continue
         rows[date] = (open_price, high_price, low_price, close_price)
 
+    rows = _merge_weekend_rows(rows)
     if len(rows) < 2:
         return None
 
@@ -393,9 +482,30 @@ def fetch_and_save():
                 error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
                 print(f"FRED unavailable for {series_id}; using fallback ({error}).")
 
+        # الارتباط الحي بين عوائد الذهب وناسداك (آخر 60 جلسة مشتركة).
+        correlation = None
+        try:
+            nasdaq_series = fetch_fred_series("NASDAQCOM", CORRELATION_WINDOW + 20)
+            correlation = compute_return_correlation(chart_data, nasdaq_series)
+        except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
+            error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
+            print(f"Correlation not computed ({error}); using neutral value.")
+
         data = _build_data(previous_data, gold_data)
         data.update(indicator_values)
         data["sources"].update(indicator_sources)
+
+        if correlation is not None:
+            data["gold_equity_corr"] = round(correlation, 4)
+            data["sources"]["gold_equity_corr"] = (
+                f"محسوب — ارتباط عوائد {CORRELATION_WINDOW} جلسة (الذهب مقابل NASDAQCOM)"
+            )
+        else:
+            data["gold_equity_corr"] = 0.0
+            data["sources"]["gold_equity_corr"] = "غير محسوب — قيمة محايدة"
+        # لا مصدر حياً لهذين المدخلين بعد؛ قيم محايدة بدل ثوابت تحرّك التوقع.
+        data["gold_ai_correlation"] = 0.0
+        data["volume_spike"] = 1.0
         _atomic_save(data, chart_data)
     except (OSError, TypeError, ValueError) as exc:
         print(f"CRITICAL: Could not save updated files: {type(exc).__name__}")

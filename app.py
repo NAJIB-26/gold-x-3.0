@@ -329,6 +329,12 @@ with tab1:
             <div class="metric-meta">مقياس داخلي من 10، وليس ضماناً للدقة</div>
         </div>""", unsafe_allow_html=True)
 
+    st.caption(
+        f"🔌 يعتمد التوقع حالياً على {result['live_inputs_count']} من "
+        f"{result['model_inputs_count']} مدخلاً حياً؛ بقية المدخلات قيم محايدة "
+        "لا تؤثر في التوقع لأنه لا توجد لها مصادر بيانات حية بعد."
+    )
+
     st.markdown("<hr>", unsafe_allow_html=True)
 
     # ─── حالة السوق والتوصية ───
@@ -516,7 +522,18 @@ with tab1:
         """, unsafe_allow_html=True)
 
     # 4. الارتباط بالأسهم
-    with st.expander("🔗 ارتباط الذهب بالأسهم — القيمة الحالية: " + f"{data['gold_equity_corr']:.2f}"):
+    corr_is_live = bool(data.get('corr_is_live'))
+    corr_text = f"{data['gold_equity_corr']:.2f}" if corr_is_live else "غير محسوب"
+    if not corr_is_live:
+        corr_status = '⏸️ لم يُحسب بعد من بيانات حية؛ يُستخدم قيمة محايدة لا تؤثر في التوقع.'
+    elif data['gold_equity_corr'] > 0.5:
+        corr_status = '🔴 مرتفع جداً — الذهب رهينة للأسهم'
+    elif data['gold_equity_corr'] > 0.3:
+        corr_status = '🟠 مرتفع — حذر'
+    else:
+        corr_status = '🟢 منخفض — الذهب ملاذ آمن حقيقي'
+
+    with st.expander("🔗 ارتباط الذهب بالأسهم — القيمة الحالية: " + corr_text):
         st.markdown(f"""
         <div class="explainer-box">
         <strong>ما هو؟</strong> يقيس كيف يتحرك الذهب مع أسهم التكنولوجيا (ناسداك). يتراوح بين -1 و +1.<br><br>
@@ -524,10 +541,8 @@ with tab1:
         • <strong>ارتباط منخفض (&lt; 0.2):</strong> الذهب يتحرك مستقلاً — هذا هو الوضع الطبيعي (ملاذ آمن حقيقي).<br>
         • <strong>ارتباط مرتفع (&gt; 0.5):</strong> الذهب يتحرك مع الأسهم — خطر! يعني أن البيع القسري للأسهم سيسحب الذهب للأسفل معه.<br><br>
         <strong>العلاقة:</strong> كلما زاد الارتباط، قلّت حصانة الذهب أمام انهيار الأسهم.<br><br>
-        <strong>القيمة الحالية ({data['gold_equity_corr']:.2f}):</strong> 
-        {'🔴 مرتفع جداً — الذهب رهينة للأسهم' if data['gold_equity_corr'] > 0.5 else 
-         '🟠 مرتفع — حذر' if data['gold_equity_corr'] > 0.3 else 
-         '🟢 منخفض — الذهب ملاذ آمن حقيقي'}
+        <strong>القيمة الحالية ({corr_text}):</strong>
+        {corr_status}
         </div>
         """, unsafe_allow_html=True)
 
@@ -559,7 +574,8 @@ with tab1:
         <strong>ما هي؟</strong> مقياس داخلي من 10 لحجم الإشارة التي ينتجها النموذج، وليس احتمالاً إحصائياً أو ضماناً للدقة.<br><br>
         <strong>لماذا تنخفض؟</strong><br>
         • في حالة CRISIS، تنخفض الثقة تلقائياً لأن السوق غير عقلاني.<br>
-        • إذا كان التغير المتوقع صغيراً (مثلاً 0.5%)، تنخفض الثقة.<br><br>
+        • إذا كان التغير المتوقع صغيراً (مثلاً 0.5%)، تنخفض الثقة.<br>
+        • لا تتجاوز القيمة نسبة المدخلات الحية من إجمالي مدخلات النموذج.<br><br>
         <strong>المستويات:</strong><br>
         • <strong>0-3:</strong> قوة إشارة منخفضة.<br>
         • <strong>4-6:</strong> قوة إشارة متوسطة.<br>
@@ -680,7 +696,7 @@ with st.sidebar:
     st.metric("الدولار الواسع (DTWEXBGS)", f"{data['dxy_value']:.2f}")
     st.metric("عائد 10 سنوات", f"{data['treasury_yield']:.2f}%")
     st.metric("ناسداك", f"{data['nasdaq_value']:,.0f}")
-    st.metric("الارتباط بالأسهم", f"{data['gold_equity_corr']:.2f}")
+    st.metric("الارتباط بالأسهم (60 جلسة)", corr_text)
     
     st.markdown("---")
     if st.button("🔄 تحديث البيانات والأخبار", use_container_width=True):
