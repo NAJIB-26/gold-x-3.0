@@ -1,0 +1,652 @@
+From 15ccc24cdad99b2b86f816c699784d8ddb42f692 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 02:38:49 +0300
+Subject: [PATCH] Quick fix: neutral model inputs, live gold/Nasdaq
+ correlation, merged weekend bars
+
+- model.py: replace hardcoded inputs (fed_stance, open interest, AI bubble,
+  etc.) with neutral values via prepare_model_inputs(); fix fed_stance unit
+  mismatch (FED_STANCE_SCALE); cap signal strength by live-input coverage.
+- data_fetcher.py: stop injecting constants that forced the STRESS regime and
+  a fixed -6.4% forecast; report which inputs are live.
+- updater.py: compute 60-session gold/NASDAQCOM return correlation from FRED
+  instead of the fixed 0.45; merge Saturday/Sunday bars into Friday.
+- app.py: show live-input coverage and "not computed" state for correlation.
+- tests/test_quick_fix.py: unit tests (python -m unittest discover -s tests).
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014Dcoy39XRsRRez8q6X99Yq
+---
+ app.py                  |  30 +++++++--
+ data_fetcher.py         |  40 +++--------
+ model.py                |  91 ++++++++++++++++++++++++-
+ tests/test_quick_fix.py | 145 ++++++++++++++++++++++++++++++++++++++++
+ updater.py              | 124 ++++++++++++++++++++++++++++++++--
+ 5 files changed, 383 insertions(+), 47 deletions(-)
+ create mode 100644 tests/test_quick_fix.py
+
+diff --git a/app.py b/app.py
+index 29caafa..48b2a48 100644
+--- a/app.py
++++ b/app.py
+@@ -329,6 +329,12 @@ with tab1:
+             <div class="metric-meta">مقياس داخلي من 10، وليس ضماناً للدقة</div>
+         </div>""", unsafe_allow_html=True)
+ 
++    st.caption(
++        f"🔌 يعتمد التوقع حالياً على {result['live_inputs_count']} من "
++        f"{result['model_inputs_count']} مدخلاً حياً؛ بقية المدخلات قيم محايدة "
++        "لا تؤثر في التوقع لأنه لا توجد لها مصادر بيانات حية بعد."
++    )
++
+     st.markdown("<hr>", unsafe_allow_html=True)
+ 
+     # ─── حالة السوق والتوصية ───
+@@ -516,7 +522,18 @@ with tab1:
+         """, unsafe_allow_html=True)
+ 
+     # 4. الارتباط بالأسهم
+-    with st.expander("🔗 ارتباط الذهب بالأسهم — القيمة الحالية: " + f"{data['gold_equity_corr']:.2f}"):
++    corr_is_live = bool(data.get('corr_is_live'))
++    corr_text = f"{data['gold_equity_corr']:.2f}" if corr_is_live else "غير محسوب"
++    if not corr_is_live:
++        corr_status = '⏸️ لم يُحسب بعد من بيانات حية؛ يُستخدم قيمة محايدة لا تؤثر في التوقع.'
++    elif data['gold_equity_corr'] > 0.5:
++        corr_status = '🔴 مرتفع جداً — الذهب رهينة للأسهم'
++    elif data['gold_equity_corr'] > 0.3:
++        corr_status = '🟠 مرتفع — حذر'
++    else:
++        corr_status = '🟢 منخفض — الذهب ملاذ آمن حقيقي'
++
++    with st.expander("🔗 ارتباط الذهب بالأسهم — القيمة الحالية: " + corr_text):
+         st.markdown(f"""
+         <div class="explainer-box">
+         <strong>ما هو؟</strong> يقيس كيف يتحرك الذهب مع أسهم التكنولوجيا (ناسداك). يتراوح بين -1 و +1.<br><br>
+@@ -524,10 +541,8 @@ with tab1:
+         • <strong>ارتباط منخفض (&lt; 0.2):</strong> الذهب يتحرك مستقلاً — هذا هو الوضع الطبيعي (ملاذ آمن حقيقي).<br>
+         • <strong>ارتباط مرتفع (&gt; 0.5):</strong> الذهب يتحرك مع الأسهم — خطر! يعني أن البيع القسري للأسهم سيسحب الذهب للأسفل معه.<br><br>
+         <strong>العلاقة:</strong> كلما زاد الارتباط، قلّت حصانة الذهب أمام انهيار الأسهم.<br><br>
+-        <strong>القيمة الحالية ({data['gold_equity_corr']:.2f}):</strong> 
+-        {'🔴 مرتفع جداً — الذهب رهينة للأسهم' if data['gold_equity_corr'] > 0.5 else 
+-         '🟠 مرتفع — حذر' if data['gold_equity_corr'] > 0.3 else 
+-         '🟢 منخفض — الذهب ملاذ آمن حقيقي'}
++        <strong>القيمة الحالية ({corr_text}):</strong>
++        {corr_status}
+         </div>
+         """, unsafe_allow_html=True)
+ 
+@@ -559,7 +574,8 @@ with tab1:
+         <strong>ما هي؟</strong> مقياس داخلي من 10 لحجم الإشارة التي ينتجها النموذج، وليس احتمالاً إحصائياً أو ضماناً للدقة.<br><br>
+         <strong>لماذا تنخفض؟</strong><br>
+         • في حالة CRISIS، تنخفض الثقة تلقائياً لأن السوق غير عقلاني.<br>
+-        • إذا كان التغير المتوقع صغيراً (مثلاً 0.5%)، تنخفض الثقة.<br><br>
++        • إذا كان التغير المتوقع صغيراً (مثلاً 0.5%)، تنخفض الثقة.<br>
++        • لا تتجاوز القيمة نسبة المدخلات الحية من إجمالي مدخلات النموذج.<br><br>
+         <strong>المستويات:</strong><br>
+         • <strong>0-3:</strong> قوة إشارة منخفضة.<br>
+         • <strong>4-6:</strong> قوة إشارة متوسطة.<br>
+@@ -680,7 +696,7 @@ with st.sidebar:
+     st.metric("الدولار الواسع (DTWEXBGS)", f"{data['dxy_value']:.2f}")
+     st.metric("عائد 10 سنوات", f"{data['treasury_yield']:.2f}%")
+     st.metric("ناسداك", f"{data['nasdaq_value']:,.0f}")
+-    st.metric("الارتباط بالأسهم", f"{data['gold_equity_corr']:.2f}")
++    st.metric("الارتباط بالأسهم (60 جلسة)", corr_text)
+     
+     st.markdown("---")
+     if st.button("🔄 تحديث البيانات والأخبار", use_container_width=True):
+diff --git a/data_fetcher.py b/data_fetcher.py
+index 6e1555d..d783265 100644
+--- a/data_fetcher.py
++++ b/data_fetcher.py
+@@ -5,6 +5,8 @@ import time
+ import requests
+ import streamlit as st
+ 
++from model import prepare_model_inputs
++
+ 
+ # Cache a single snapshot for 30 minutes to limit network traffic and memory use.
+ @st.cache_data(ttl=1800, max_entries=1)
+@@ -33,63 +35,39 @@ def fetch_all_data():
+         if not math.isfinite(price) or price <= 0:
+             raise ValueError("سعر الذهب غير صالح في ملف البيانات")
+ 
+-        # إضافة القيم الافتراضية التي يحتاجها النموذج.
+-        data["tip_change"] = 0.002
+-        data["cpi_change"] = 0.004
+-        data["fed_stance"] = -0.8
+-        data["algo_intensity"] = 0.75
+-        data["open_interest_ratio"] = 1.5
+-        data["etf_outflow_ratio"] = 0.01
+-        data["ai_bubble_score"] = 0.75
+-        data["ai_earnings_surprise"] = -0.02
+-        data["ipo_sentiment"] = 0.0
+-
+         # تنظيف القيم غير المحدودة القادمة من أي مصدر.
+-        for key, value in data.items():
++        for key, value in list(data.items()):
+             if isinstance(value, (int, float)) and not math.isfinite(value):
+                 data[key] = 0.0
+ 
+         defaults = {
+             "price_change": 0.0,
+-            "volume_spike": 1.0,
+             "dxy_change": 0.0,
+             "sp500_change_5d": 0.0,
+             "vix": 20.0,
+             "treasury_yield": 4.92,
+             "dxy_value": 104.3,
+             "nasdaq_value": 22000.0,
+-            "gold_equity_corr": 0.45,
+-            "gold_ai_correlation": 0.45,
+         }
+         for key, value in defaults.items():
+             if data.get(key) is None:
+                 data[key] = value
+ 
+-        return data
++        # المدخلات التي لا مصدر حياً لها تُضبط على قيم محايدة (لا ثوابت تحرّك التوقع)،
++        # وتُحدَّد المدخلات الحية ليُعرض للمستخدم عددها الحقيقي.
++        return prepare_model_inputs(data)
+     except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
+         st.error(f"فشل جلب أحدث ملف أسعار من GitHub: {exc}")
+         # لا نضع وقت تحديث حديثًا لقيمة احتياطية؛ حتى تظهر حالة البيانات بوضوح.
+-        return {
++        return prepare_model_inputs({
+             "current_price": 3628.0,
+             "price_change": 0.0,
+-            "volume_spike": 1.0,
+             "dxy_change": 0.0,
+             "dxy_value": 104.3,
+             "sp500_change_5d": 0.0,
+             "nasdaq_value": 22000.0,
+-            "vix": 26.6,
++            "vix": 20.0,
+             "treasury_yield": 4.92,
+-            "gold_equity_corr": 0.45,
+-            "gold_ai_correlation": 0.45,
+-            "tip_change": 0.002,
+-            "cpi_change": 0.004,
+-            "fed_stance": -0.8,
+-            "algo_intensity": 0.75,
+-            "open_interest_ratio": 1.5,
+-            "etf_outflow_ratio": 0.01,
+-            "ai_bubble_score": 0.75,
+-            "ai_earnings_surprise": -0.02,
+-            "ipo_sentiment": 0.0,
+             "sources": {
+                 "gold": "⚠️ احتياطي — تعذر جلب data.json من GitHub",
+                 "vix": "⚠️ احتياطي",
+@@ -98,4 +76,4 @@ def fetch_all_data():
+                 "nasdaq": "⚠️ احتياطي",
+                 "treasury": "⚠️ احتياطي",
+             },
+-        }
++        })
+diff --git a/model.py b/model.py
+index 5ad6e23..928949d 100644
+--- a/model.py
++++ b/model.py
+@@ -1,7 +1,85 @@
+ """نموذج GOLD-X 3.0"""
++import math
+ import numpy as np
+ from enum import Enum
+ 
++# المدخلات الخمسة عشر التي يقرؤها النموذج في gold_x_model.
++MODEL_INPUTS = (
++    "vix", "sp500_change_5d", "gold_equity_corr", "algo_intensity",
++    "open_interest_ratio", "dxy_change", "tip_change", "cpi_change",
++    "fed_stance", "volume_spike", "etf_outflow_ratio", "ai_bubble_score",
++    "ai_earnings_surprise", "ipo_sentiment", "gold_ai_correlation",
++)
++
++# المدخلات التي تُقرأ حالياً من مصدر حي. ما عداها قيم محايدة (لا تُسجّل أي نقاط ولا تحرّك التوقع).
++DEFAULT_LIVE_INPUTS = ("vix", "dxy_change", "sp500_change_5d")
++
++# قيم محايدة للمدخلات التي لا يوجد لها مصدر بيانات حي بعد.
++NEUTRAL_INPUTS = {
++    "tip_change": 0.0,
++    "cpi_change": 0.0,
++    "fed_stance": 0.0,
++    "algo_intensity": 0.0,
++    "open_interest_ratio": 1.0,
++    "etf_outflow_ratio": 0.0,
++    "ai_bubble_score": 0.0,
++    "ai_earnings_surprise": 0.0,
++    "ipo_sentiment": 0.0,
++    "volume_spike": 1.0,
++    "gold_ai_correlation": 0.0,
++    "gold_equity_corr": 0.0,
++}
++
++# fed_stance رقم بلا مقياس في [-1, 1]، بينما بقية مدخلات النموذج الاقتصادي نسب كسرية
++# (مثل 0.0037 = 0.37%). هذا المعامل يحوّله إلى نسبة كسرية ليبقى أثره أقصاه 0.15%.
++FED_STANCE_SCALE = 0.01
++
++
++def _source_is_live(source):
++    text = str(source or "").strip().lower()
++    if not text:
++        return False
++    return not any(term in text for term in ("احتياطي", "fallback", "غير محدد", "غير محسوب"))
++
++
++def prepare_model_inputs(data):
++    """يجهّز مدخلات النموذج: يحدد المدخلات الحية ويضع قيماً محايدة لغير الحية.
++
++    لا يكتب أي ثابت افتراضي يحرّك التوقع. الارتباط بالأسهم يُعدّ حياً فقط إذا حسبه
++    updater.py وأشار إلى ذلك في data['sources']['gold_equity_corr'] بكلمة «محسوب».
++    """
++    data = dict(data)
++    sources = data.get("sources")
++    sources = dict(sources) if isinstance(sources, dict) else {}
++    data["sources"] = sources
++
++    live = []
++    if _source_is_live(sources.get("vix")):
++        live.append("vix")
++    if _source_is_live(sources.get("dxy_change")):
++        live.append("dxy_change")
++    if _source_is_live(sources.get("nasdaq")):
++        live.append("sp500_change_5d")
++
++    corr = data.get("gold_equity_corr")
++    corr_live = (
++        str(sources.get("gold_equity_corr", "")).startswith("محسوب")
++        and isinstance(corr, (int, float))
++        and math.isfinite(corr)
++        and -1.0 <= corr <= 1.0
++    )
++
++    for key, value in NEUTRAL_INPUTS.items():
++        if key == "gold_equity_corr" and corr_live:
++            continue
++        data[key] = value
++    if corr_live:
++        live.append("gold_equity_corr")
++
++    data["live_inputs"] = live
++    data["corr_is_live"] = corr_live
++    return data
++
+ 
+ class MarketRegime(Enum):
+     NORMAL = "normal"
+@@ -40,7 +118,8 @@ def economic_model(dxy_change, tip_change, cpi_change, fed_stance, regime):
+         MarketRegime.CRISIS:  {'dxy': -0.30, 'tip': -0.40, 'cpi': 0.30, 'fed': 0.05},
+     }[regime]
+     return (betas['dxy'] * dxy_change + betas['tip'] * tip_change +
+-            betas['cpi'] * cpi_change + betas['fed'] * fed_stance)
++            betas['cpi'] * cpi_change +
++            betas['fed'] * fed_stance * FED_STANCE_SCALE)
+ 
+ 
+ def flow_model(open_interest_ratio, volume_spike, etf_outflow_ratio, regime):
+@@ -139,7 +218,13 @@ def gold_x_model(data):
+     penalty = {MarketRegime.NORMAL: 0, MarketRegime.STRESS: 1.5,
+                MarketRegime.CRISIS: 3.0}[regime]
+     confidence = min(10, base_conf + penalty)
+-    
++
++    # لا تتجاوز قوة الإشارة نسبة المدخلات الحية من إجمالي مدخلات النموذج،
++    # حتى لا تبدو إشارة مبنية على قيم ثابتة وكأنها قوية.
++    live_inputs = set(data.get('live_inputs', DEFAULT_LIVE_INPUTS)) & set(MODEL_INPUTS)
++    coverage = len(live_inputs) / len(MODEL_INPUTS)
++    confidence = min(confidence, 10 * coverage)
++
+     if radar['status'] == "CRITICAL":
+         rec = "⛔ لا تشترِ. بيع قسري نشط. انتظر 48-72 ساعة."
+     elif change > 0.02 and confidence > 5:
+@@ -152,6 +237,8 @@ def gold_x_model(data):
+     return {
+         'regime': regime.value, 'change_pct': change * 100,
+         'predicted_price': predicted, 'confidence': confidence,
++        'coverage': coverage, 'live_inputs_count': len(live_inputs),
++        'model_inputs_count': len(MODEL_INPUTS),
+         'recommendation': rec, 'radar': radar, 'warnings': warnings,
+         'stagflation_probability': stagflation_index(),
+         'breakdown': {'economic': round(econ, 4), 'flow': round(flow, 4),
+diff --git a/tests/test_quick_fix.py b/tests/test_quick_fix.py
+new file mode 100644
+index 0000000..f9d5204
+--- /dev/null
++++ b/tests/test_quick_fix.py
+@@ -0,0 +1,145 @@
++"""اختبارات الإصلاح السريع لنموذج GOLD-X 3.0.
++
++التشغيل من جذر المستودع:  python -m unittest discover -s tests -v
++(لا تحتاج streamlit ولا اتصالاً بالإنترنت).
++"""
++import datetime
++import json
++import math
++import os
++import random
++import sys
++import unittest
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++
++import model  # noqa: E402
++import updater  # noqa: E402
++
++LIVE_SOURCES = {
++    "gold": "Twelve Data (XAU/USD)",
++    "vix": "FRED",
++    "dxy": "FRED — DTWEXBGS (المؤشر الاسمي الواسع)",
++    "dxy_change": "FRED — DTWEXBGS (تغير 5 جلسات)",
++    "nasdaq": "FRED — NASDAQCOM (ناسداك المركب؛ مصدر sp500_change_5d)",
++    "treasury": "FRED",
++}
++
++
++def snapshot(**overrides):
++    data = {
++        "current_price": 3793.53,
++        "price_change": 0.0,
++        "dxy_change": 0.0037,
++        "sp500_change_5d": 0.0024,
++        "vix": 18.46,
++        "treasury_yield": 5.08,
++        "sources": dict(LIVE_SOURCES),
++    }
++    data.update(overrides)
++    return data
++
++
++def weekday_dates(count, start=datetime.date(2026, 1, 5)):
++    dates, day = [], start
++    while len(dates) < count:
++        if day.weekday() < 5:
++            dates.append(day.isoformat())
++        day += datetime.timedelta(days=1)
++    return dates
++
++
++class ModelInputsTests(unittest.TestCase):
++    def test_hardcoded_inputs_no_longer_force_stress(self):
++        result = model.gold_x_model(model.prepare_model_inputs(snapshot()))
++        self.assertEqual(result["regime"], "normal")
++        self.assertLess(abs(result["change_pct"]), 1.0)
++
++    def test_current_repo_data_json(self):
++        with open(os.path.join(ROOT, "data.json"), encoding="utf-8") as file:
++            data = json.load(file)
++        result = model.gold_x_model(model.prepare_model_inputs(data))
++        self.assertEqual(result["regime"], "normal")
++        self.assertLess(abs(result["change_pct"]), 1.0)
++        self.assertEqual(result["live_inputs_count"], 3)
++
++    def test_live_inputs_can_still_move_the_regime(self):
++        data = model.prepare_model_inputs(snapshot(vix=40.0, sp500_change_5d=-0.06))
++        self.assertEqual(model.gold_x_model(data)["regime"], "stress")
++
++    def test_fed_stance_is_scaled_to_fraction_units(self):
++        value = model.economic_model(0.0, 0.0, 0.0, -0.8, model.MarketRegime.NORMAL)
++        self.assertLess(abs(value), 0.002)
++
++    def test_confidence_is_capped_by_live_coverage(self):
++        data = model.prepare_model_inputs(snapshot(dxy_change=0.2))
++        result = model.gold_x_model(data)
++        self.assertLessEqual(result["confidence"], 10 * result["coverage"] + 1e-9)
++        self.assertLessEqual(result["confidence"], 2.0 + 1e-9)
++
++    def test_fallback_sources_are_not_live(self):
++        sources = dict(LIVE_SOURCES, vix="⚠️ احتياطي", dxy_change="⚠️ احتياطي — تعذرت القراءة")
++        data = model.prepare_model_inputs(snapshot(sources=sources))
++        self.assertNotIn("vix", data["live_inputs"])
++        self.assertNotIn("dxy_change", data["live_inputs"])
++        self.assertIn("sp500_change_5d", data["live_inputs"])
++
++    def test_correlation_is_live_only_when_computed(self):
++        stale = model.prepare_model_inputs(snapshot(gold_equity_corr=0.45))
++        self.assertFalse(stale["corr_is_live"])
++        self.assertEqual(stale["gold_equity_corr"], 0.0)
++
++        sources = dict(LIVE_SOURCES, gold_equity_corr="محسوب — ارتباط عوائد 60 جلسة")
++        fresh = model.prepare_model_inputs(snapshot(gold_equity_corr=0.45, sources=sources))
++        self.assertTrue(fresh["corr_is_live"])
++        self.assertEqual(fresh["gold_equity_corr"], 0.45)
++        self.assertIn("gold_equity_corr", fresh["live_inputs"])
++
++
++class UpdaterTests(unittest.TestCase):
++    def test_weekend_rows_merge_into_friday(self):
++        rows = {
++            "2026-12-04": (100, 110, 95, 105),
++            "2026-12-05": (105, 108, 104, 106),
++            "2026-12-06": (106, 112, 106, 111),
++            "2026-12-07": (111, 113, 110, 112),
++        }
++        merged = updater._merge_weekend_rows(rows)
++        self.assertEqual(sorted(merged), ["2026-12-04", "2026-12-07"])
++        self.assertEqual(merged["2026-12-04"], (100, 112, 95, 111))
++        self.assertEqual(merged["2026-12-07"], (111, 113, 110, 112))
++
++    def test_normalise_bars_has_no_weekend_dates(self):
++        points = [
++            {"datetime": d, "open": 100, "high": 101, "low": 99, "close": 100}
++            for d in ("2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07")
++        ]
++        bars = updater._normalise_bars(points, "datetime", "open", "high", "low", "close")
++        for day in bars["dates"]:
++            self.assertLess(datetime.date.fromisoformat(day).weekday(), 5)
++        self.assertEqual(len(bars["dates"]), 3)
++
++    def _series(self, count=100):
++        rng = random.Random(1)
++        dates = weekday_dates(count)
++        gold, level = [], 2000.0
++        for _ in dates:
++            level *= math.exp(rng.gauss(0, 0.01))
++            gold.append(level)
++        return dates, gold
++
++    def test_correlation_positive_negative_and_insufficient(self):
++        dates, gold = self._series()
++        chart = {"dates": dates, "close": gold}
++        same = list(zip(dates, [value * 3 for value in gold]))
++        inverse = list(zip(dates, [1.0 / value for value in gold]))
++        self.assertAlmostEqual(updater.compute_return_correlation(chart, same), 1.0, places=6)
++        self.assertAlmostEqual(updater.compute_return_correlation(chart, inverse), -1.0, places=6)
++        self.assertIsNone(updater.compute_return_correlation(chart, same[:20]))
++        flat = [(day, 100.0) for day in dates]
++        self.assertIsNone(updater.compute_return_correlation(chart, flat))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/updater.py b/updater.py
+index f655b59..b313f9f 100644
+--- a/updater.py
++++ b/updater.py
+@@ -2,7 +2,7 @@ import json
+ import math
+ import os
+ import tempfile
+-from datetime import datetime, timezone
++from datetime import date as date_type, datetime, timedelta, timezone
+ 
+ import requests
+ 
+@@ -23,10 +23,13 @@ INDICATOR_DEFAULTS = {
+     "sp500_change_5d": 0.0,
+     "vix": 20.0,
+     "treasury_yield": 4.92,
+-    "gold_equity_corr": 0.45,
+-    "gold_ai_correlation": 0.45,
++    "gold_equity_corr": 0.0,
++    "gold_ai_correlation": 0.0,
+     "volume_spike": 1.0,
+ }
++# نافذة حساب الارتباط (عدد الجلسات) والحد الأدنى من العوائد المشتركة لقبول النتيجة.
++CORRELATION_WINDOW = 60
++MIN_CORRELATION_RETURNS = 30
+ SOURCE_KEYS = ("gold", "vix", "dxy", "nasdaq", "treasury")
+ FRED_INDICATORS = {
+     "dxy_value": ("DTWEXBGS", "dxy"),
+@@ -69,8 +72,8 @@ def _positive_number(value):
+     return number if math.isfinite(number) and number > 0 else None
+ 
+ 
+-def fetch_fred(series_id, observation_count=1):
+-    """جلب أحدث عدد مطلوب من القراءات الصالحة، مع تخطي المشاهدات الفارغة."""
++def _fred_observations(series_id, observation_count=1):
++    """أحدث (تاريخ، قيمة) صالحة من FRED، الأحدث أولاً، مع تخطي المشاهدات الفارغة."""
+     api_key = os.environ.get("FRED_API_KEY", "").strip()
+     if not api_key:
+         raise DataSourceError("FRED_API_KEY is not configured")
+@@ -105,7 +108,7 @@ def fetch_fred(series_id, observation_count=1):
+             continue
+         value = _positive_number(raw_value)
+         if value is not None:
+-            valid_values.append(value)
++            valid_values.append((str(observation.get("date") or ""), value))
+             if len(valid_values) == observation_count:
+                 break
+ 
+@@ -113,7 +116,58 @@ def fetch_fred(series_id, observation_count=1):
+         raise DataSourceError(
+             f"FRED returned fewer than {observation_count} valid observations for {series_id}"
+         )
+-    return valid_values if observation_count > 1 else valid_values[0]
++    return valid_values
++
++
++def fetch_fred(series_id, observation_count=1):
++    """جلب أحدث عدد مطلوب من القراءات الصالحة، مع تخطي المشاهدات الفارغة."""
++    values = [value for _, value in _fred_observations(series_id, observation_count)]
++    return values if observation_count > 1 else values[0]
++
++
++def fetch_fred_series(series_id, observation_count):
++    """آخر القراءات الصالحة مع تواريخها، مرتبة من الأقدم إلى الأحدث."""
++    return list(reversed(_fred_observations(series_id, observation_count)))
++
++
++def _pearson(xs, ys):
++    count = len(xs)
++    if count < 2 or count != len(ys):
++        return None
++    mean_x = sum(xs) / count
++    mean_y = sum(ys) / count
++    var_x = sum((x - mean_x) ** 2 for x in xs)
++    var_y = sum((y - mean_y) ** 2 for y in ys)
++    if var_x <= 0 or var_y <= 0:
++        return None
++    covariance = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
++    result = covariance / math.sqrt(var_x * var_y)
++    return result if math.isfinite(result) else None
++
++
++def compute_return_correlation(gold_chart, other_series, window=CORRELATION_WINDOW):
++    """ارتباط بيرسون بين العوائد اللوغاريتمية للذهب وسلسلة أخرى على التواريخ المشتركة.
++
++    gold_chart: قاموس الشموع (dates, close). other_series: قائمة (تاريخ، قيمة).
++    تُحسب العوائد بين التواريخ المشتركة المتتالية فقط، فتتوافق الفترة لدى السلسلتين.
++    يعيد None إذا لم تتوفر بيانات كافية.
++    """
++    gold = dict(zip(gold_chart.get("dates", []), gold_chart.get("close", [])))
++    other = {day: value for day, value in other_series if day}
++    common = sorted(set(gold) & set(other))
++
++    gold_returns, other_returns = [], []
++    for previous, current in zip(common, common[1:]):
++        if min(gold[previous], gold[current], other[previous], other[current]) <= 0:
++            continue
++        gold_returns.append(math.log(gold[current] / gold[previous]))
++        other_returns.append(math.log(other[current] / other[previous]))
++
++    gold_returns = gold_returns[-window:]
++    other_returns = other_returns[-window:]
++    if len(gold_returns) < MIN_CORRELATION_RETURNS:
++        return None
++    return _pearson(gold_returns, other_returns)
+ 
+ 
+ def _date_string(value):
+@@ -138,6 +192,40 @@ def _date_string(value):
+         return text[:10] if len(text) >= 10 else None
+ 
+ 
++def _merge_weekend_rows(rows):
++    """دمج شموع السبت والأحد في آخر يوم عمل سابق (الجمعة).
++
++    السوق لا يعمل جلسات حقيقية في العطلة، فتظهر شموع شبه ثابتة تُفسد المتوسطات وعدّ
++    «5 جلسات». الدمج يحافظ على بيانات العطلة (أعلى/أدنى/إغلاق) دون جلسات وهمية.
++    """
++    merged = {}
++    for day in sorted(rows):
++        row = rows[day]
++        try:
++            parsed = date_type.fromisoformat(day)
++        except ValueError:
++            merged[day] = row
++            continue
++
++        target = day
++        if parsed.weekday() >= 5:
++            target = (parsed - timedelta(days=parsed.weekday() - 4)).isoformat()
++
++        if target == day:
++            merged[day] = row
++        elif target in merged:
++            open_price, high_price, low_price, _ = merged[target]
++            merged[target] = (
++                open_price,
++                max(high_price, row[1]),
++                min(low_price, row[2]),
++                row[3],
++            )
++        else:
++            merged[target] = row
++    return merged
++
++
+ def _normalise_bars(points, date_key, open_key, high_key, low_key, close_key):
+     if not isinstance(points, list):
+         return None
+@@ -159,6 +247,7 @@ def _normalise_bars(points, date_key, open_key, high_key, low_key, close_key):
+             continue
+         rows[date] = (open_price, high_price, low_price, close_price)
+ 
++    rows = _merge_weekend_rows(rows)
+     if len(rows) < 2:
+         return None
+ 
+@@ -393,9 +482,30 @@ def fetch_and_save():
+                 error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
+                 print(f"FRED unavailable for {series_id}; using fallback ({error}).")
+ 
++        # الارتباط الحي بين عوائد الذهب وناسداك (آخر 60 جلسة مشتركة).
++        correlation = None
++        try:
++            nasdaq_series = fetch_fred_series("NASDAQCOM", CORRELATION_WINDOW + 20)
++            correlation = compute_return_correlation(chart_data, nasdaq_series)
++        except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
++            error = str(exc) if isinstance(exc, DataSourceError) else type(exc).__name__
++            print(f"Correlation not computed ({error}); using neutral value.")
++
+         data = _build_data(previous_data, gold_data)
+         data.update(indicator_values)
+         data["sources"].update(indicator_sources)
++
++        if correlation is not None:
++            data["gold_equity_corr"] = round(correlation, 4)
++            data["sources"]["gold_equity_corr"] = (
++                f"محسوب — ارتباط عوائد {CORRELATION_WINDOW} جلسة (الذهب مقابل NASDAQCOM)"
++            )
++        else:
++            data["gold_equity_corr"] = 0.0
++            data["sources"]["gold_equity_corr"] = "غير محسوب — قيمة محايدة"
++        # لا مصدر حياً لهذين المدخلين بعد؛ قيم محايدة بدل ثوابت تحرّك التوقع.
++        data["gold_ai_correlation"] = 0.0
++        data["volume_spike"] = 1.0
+         _atomic_save(data, chart_data)
+     except (OSError, TypeError, ValueError) as exc:
+         print(f"CRITICAL: Could not save updated files: {type(exc).__name__}")
+-- 
+2.43.0
+
