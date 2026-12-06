@@ -277,6 +277,11 @@ with st.spinner("⏳ جاري جلب البيانات والأخبار..."):
 
 result = gold_x_model(data)
 last_update_text, data_is_stale = _format_update_age(data.get("updated_at"))
+if data.get("price_is_live"):
+    _price_age_text, _ = _format_update_age(data.get("price_updated_at"))
+    price_meta = f"🟢 سعر مباشر — {_price_age_text}"
+else:
+    price_meta = f"{'🟡' if data_is_stale else '🟢'} سعر اللقطة — {last_update_text}"
 
 
 # ═══════════════════════════════════════════════════
@@ -306,6 +311,7 @@ with tab1:
             <div class="{'metric-delta-pos' if data['price_change'] >= 0 else 'metric-delta-neg'}">
                 {data['price_change']*100:+.2f}%
             </div>
+            <div class="metric-meta">{price_meta}</div>
         </div>""", unsafe_allow_html=True)
 
     with col2:
@@ -687,7 +693,8 @@ with st.sidebar:
                         ('nasdaq','📈 ناسداك'),
                         ('treasury','🏛️ السندات')]:
         source = str(sources.get(key, "⚠️ احتياطي — مصدر غير محدد"))
-        icon, status_label = _source_status(source, sources_are_stale)
+        gold_is_live = key == 'gold' and data.get('price_is_live')
+        icon, status_label = _source_status(source, False if gold_is_live else sources_are_stale)
         st.markdown(f"{icon} **{label} — {status_label}:** {source}")
     
     st.markdown("---")

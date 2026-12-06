@@ -305,6 +305,7 @@ def fetch_twelve_data():
         live_data = {
             "current_price": current_price,
             "price_change": price_change,
+            "previous_close": previous_close,
             "source_name": "Twelve Data (XAU/USD)",
         }
         return live_data, chart_data
@@ -338,6 +339,7 @@ def fetch_xaus_api():
         return {
             "current_price": current_price,
             "price_change": price_change,
+            "previous_close": previous_close,
             "source_name": source_name,
         }, chart_data
     except (DataSourceError, requests.RequestException, ValueError, TypeError) as exc:
@@ -361,6 +363,9 @@ def _build_data(previous_data, gold_data):
 
     data["current_price"] = gold_data["current_price"]
     data["price_change"] = gold_data["price_change"]
+    previous_close = _positive_number(gold_data.get("previous_close"))
+    if previous_close is not None:
+        data["previous_close"] = previous_close
     sources["gold"] = gold_data["source_name"]
 
     # لا نستبدل المؤشرات الأخرى بأرقام ثابتة عند نجاح جلب الذهب فقط.
