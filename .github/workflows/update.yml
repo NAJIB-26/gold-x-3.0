@@ -2,10 +2,11 @@ name: Update Gold Data
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '3-59/10 * * * *'
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
@@ -28,16 +29,25 @@ jobs:
           cache: 'pip'
           cache-dependency-path: requirements.txt
 
+      - name: Check freshness and API cooldown
+        id: update_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/update_gate.py
+
       - name: Install dependencies
+        if: steps.update_gate.outputs.should_update == 'true'
         run: python -m pip install -r requirements.txt
 
       - name: Run updater
+        if: steps.update_gate.outputs.should_update == 'true'
         env:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
         run: python updater.py
 
       - name: Commit and push changes
+        if: steps.update_gate.outputs.should_update == 'true'
         env:
           BRANCH: ${{ github.ref_name }}
         run: |

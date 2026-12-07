@@ -16,3 +16,7 @@
 git add requirements.txt
 git commit -m "chore: bump streamlit to 1.37 for st.fragment support"
 git push
+
+## تحديث البيانات
+
+يستقصي GitHub Actions عن حداثة البيانات كل 10 دقائق، لكنه لا يضمن تنفيذ cron في موعده. يتجاوز الفحص تحديث `data.json` إذا كان `updated_at` أحدث من 40 دقيقة، ويشترط 30 دقيقة على الأقل بين بدايتي تشغيل updater الفعلية، حتى بعد الفشل. يحاول `workflow_dispatch` اليدوي فرض التحديث متى تجاوز هذا الحد الأدنى؛ أي timestamp مفقود أو غير صالح يفشل بوضوح بدل التخمين. لا يلزم إعداد خدمة أو سر جديد.
