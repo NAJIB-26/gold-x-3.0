@@ -69,17 +69,15 @@ def render_calculator():
     currency_name = CURRENCIES[currency_code][0]
 
     st.subheader(f"سعر الجرام حسب العيار — {currency_code}")
-    price_rows = [
-        {
-            "العيار": f"عيار {karat}",
-            "نسبة النقاء": format_english_number(karat / 24 * 100) + "%",
-            f"سعر الجرام ({currency_code})": format_english_number(
-                (ounce_price / GRAMS_PER_TROY_OUNCE) * (karat / 24)
-            ),
-        }
-        for karat in KARATS
+    table_lines = [
+        f"| العيار | نسبة النقاء | سعر الجرام ({currency_code}) |",
+        "| :--- | :---: | :---: |",
     ]
-    st.table(price_rows)
+    for karat in KARATS:
+        purity = format_english_number(karat / 24 * 100) + "%"
+        gram = format_english_number((ounce_price / GRAMS_PER_TROY_OUNCE) * (karat / 24))
+        table_lines.append(f"| عيار {karat} | {purity} | {gram} |")
+    st.markdown("\n".join(table_lines))
 
     st.subheader("احسب قيمة وزن محدد")
     calc_col1, calc_col2 = st.columns(2)

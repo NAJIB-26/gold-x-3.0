@@ -63,19 +63,18 @@ def render_risk_radar():
         if levels:
             st.subheader("المعايرة التاريخية (Walk-Forward 2004–2026)")
             st.caption("معدل حدوث هبوط ≥5% فعلياً خلال 20 جلسة بعد ظهور كل مستوى في الاختبار المتدرج.")
-            st.dataframe(
-                [
-                    {
-                        "المستوى": item.get("level", "—"),
-                        "معدل الهبوط الفعلي": f"{float(item.get('event_rate', 0)):.1%}",
-                        "متوسط احتمال النموذج": f"{float(item.get('mean_prob', 0)):.1%}",
-                        "عدد الأيام": item.get("n", "—"),
-                    }
-                    for item in levels
-                ],
-                hide_index=True,
-                use_container_width=True,
-            )
+            table_lines = [
+                "| المستوى | معدل الهبوط الفعلي | متوسط احتمال النموذج | عدد الأيام |",
+                "| :--- | :---: | :---: | :---: |",
+            ]
+            for item in levels:
+                table_lines.append(
+                    f"| {safe_html(item.get('level', '—'))} | "
+                    f"{float(item.get('event_rate', 0)):.1%} | "
+                    f"{float(item.get('mean_prob', 0)):.1%} | "
+                    f"{item.get('n', '—')} |"
+                )
+            st.markdown("\n".join(table_lines))
 
     with st.expander("منهجية المؤشر وحدوده الإحصائية"):
         st.markdown(
