@@ -1,101 +1,140 @@
 import json
 import math
+import os
 import time
 
 import requests
 import streamlit as st
 
+from admin_overrides import apply_overrides
+from auth import get_secret
+from live_price import apply_live_price, fetch_twelve_price
+from model import prepare_model_inputs
 
-# Cache a single snapshot for 30 minutes to limit network traffic and memory use.
-@st.cache_data(ttl=1800, max_entries=1)
-def fetch_all_data():
-    """Fetch the latest published market snapshot from the repository."""
+SNAPSHOT_TTL_SECONDS = 300
+LIVE_PRICE_TTL_SECONDS = 300
+REPO_RAW_BASE = "https://raw.githubusercontent.com/NAJIB-26/gold-x-3.0/main"
+LOCAL_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _github_raw_headers():
+    """ترويسات طلب ملفات GitHub مع دعم المستودعات الخاصة عبر التوكن دون كشفه."""
+    headers = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+    token = get_secret("GITHUB_READ_TOKEN") or get_secret("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def fetch_repo_json(filename, timeout=15):
+    """جلب ملف JSON من GitHub (عام أو خاص)، مع بديل محلي آمن داخل نفس المستودع."""
+    cache_buster = int(time.time() // SNAPSHOT_TTL_SECONDS)
+    url = f"{REPO_RAW_BASE}/{filename}?v={cache_buster}"
     try:
-        # Change the URL cache key every 30 minutes to avoid stale intermediary copies.
-        cache_buster = int(time.time() // 1800)
-        url = (
-            "https://raw.githubusercontent.com/NAJIB-26/gold-x-3.0/main/data.json"
-            f"?v={cache_buster}"
-        )
         response = requests.get(
             url,
-            timeout=15,
-            headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+            timeout=timeout,
+            headers=_github_raw_headers(),
         )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise ValueError("ملف البيانات ليس بصيغة JSON متوقعة")
+        if response.status_code == 200:
+            payload = response.json()
+            if isinstance(payload, dict):
+                return payload
+    except (requests.RequestException, ValueError, json.JSONDecodeError):
+        pass
+
+    local_path = os.path.join(LOCAL_REPO_DIR, filename)
+    try:
+        with open(local_path, "r", encoding="utf-8") as file:
+            payload = json.load(file)
+        if isinstance(payload, dict):
+            return payload
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return None
+
+
+@st.cache_data(ttl=SNAPSHOT_TTL_SECONDS, max_entries=1, show_spinner=False)
+def _fetch_manual_overrides():
+    """Fetch published admin manual overrides from GitHub/local repo."""
+    payload = fetch_repo_json("manual_overrides.json", timeout=10)
+    return payload if isinstance(payload, dict) else {}
+
+
+# Cache a single snapshot for 5 minutes to limit network traffic and memory use.
+@st.cache_data(ttl=SNAPSHOT_TTL_SECONDS, max_entries=1)
+def _fetch_snapshot():
+    """Fetch the latest published market snapshot from the repository."""
+    data = fetch_repo_json("data.json", timeout=15)
+    if isinstance(data, dict):
         try:
             price = float(data.get("current_price"))
         except (TypeError, ValueError):
-            raise ValueError("سعر الذهب غير صالح في ملف البيانات") from None
-        if not math.isfinite(price) or price <= 0:
-            raise ValueError("سعر الذهب غير صالح في ملف البيانات")
+            price = None
+        if price is not None and math.isfinite(price) and price > 0:
+            for key, value in list(data.items()):
+                if isinstance(value, (int, float)) and not math.isfinite(value):
+                    data[key] = 0.0
 
-        # إضافة القيم الافتراضية التي يحتاجها النموذج.
-        data["tip_change"] = 0.002
-        data["cpi_change"] = 0.004
-        data["fed_stance"] = -0.8
-        data["algo_intensity"] = 0.75
-        data["open_interest_ratio"] = 1.5
-        data["etf_outflow_ratio"] = 0.01
-        data["ai_bubble_score"] = 0.75
-        data["ai_earnings_surprise"] = -0.02
-        data["ipo_sentiment"] = 0.0
+            defaults = {
+                "price_change": 0.0,
+                "dxy_change": 0.0,
+                "sp500_change_5d": 0.0,
+                "vix": 20.0,
+                "treasury_yield": 4.92,
+                "dxy_value": 104.3,
+                "nasdaq_value": 22000.0,
+            }
+            for key, value in defaults.items():
+                if data.get(key) is None:
+                    data[key] = value
+            return data
 
-        # تنظيف القيم غير المحدودة القادمة من أي مصدر.
-        for key, value in data.items():
-            if isinstance(value, (int, float)) and not math.isfinite(value):
-                data[key] = 0.0
+    # لا نعرض تفاصيل الشبكة أو الاستثناءات للمتصفحين؛ نعيد حالة احتياطية واضحة وآمنة.
+    return {
+        "current_price": 3628.0,
+        "price_change": 0.0,
+        "dxy_change": 0.0,
+        "dxy_value": 104.3,
+        "sp500_change_5d": 0.0,
+        "nasdaq_value": 22000.0,
+        "vix": 20.0,
+        "treasury_yield": 4.92,
+        "sources": {
+            "gold": "⚠️ احتياطي — تعذر جلب data.json",
+            "vix": "⚠️ احتياطي",
+            "dxy": "⚠️ احتياطي — مصدر DTWEXBGS غير متاح",
+            "dxy_change": "⚠️ احتياطي — تغير 5 جلسات غير محسوب من FRED",
+            "nasdaq": "⚠️ احتياطي",
+            "treasury": "⚠️ احتياطي",
+        },
+    }
 
-        defaults = {
-            "price_change": 0.0,
-            "volume_spike": 1.0,
-            "dxy_change": 0.0,
-            "sp500_change_5d": 0.0,
-            "vix": 20.0,
-            "treasury_yield": 4.92,
-            "dxy_value": 104.3,
-            "nasdaq_value": 22000.0,
-            "gold_equity_corr": 0.45,
-            "gold_ai_correlation": 0.45,
-        }
-        for key, value in defaults.items():
-            if data.get(key) is None:
-                data[key] = value
 
-        return data
-    except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
-        st.error(f"فشل جلب أحدث ملف أسعار من GitHub: {exc}")
-        # لا نضع وقت تحديث حديثًا لقيمة احتياطية؛ حتى تظهر حالة البيانات بوضوح.
-        return {
-            "current_price": 3628.0,
-            "price_change": 0.0,
-            "volume_spike": 1.0,
-            "dxy_change": 0.0,
-            "dxy_value": 104.3,
-            "sp500_change_5d": 0.0,
-            "nasdaq_value": 22000.0,
-            "vix": 26.6,
-            "treasury_yield": 4.92,
-            "gold_equity_corr": 0.45,
-            "gold_ai_correlation": 0.45,
-            "tip_change": 0.002,
-            "cpi_change": 0.004,
-            "fed_stance": -0.8,
-            "algo_intensity": 0.75,
-            "open_interest_ratio": 1.5,
-            "etf_outflow_ratio": 0.01,
-            "ai_bubble_score": 0.75,
-            "ai_earnings_surprise": -0.02,
-            "ipo_sentiment": 0.0,
-            "sources": {
-                "gold": "⚠️ احتياطي — تعذر جلب data.json من GitHub",
-                "vix": "⚠️ احتياطي",
-                "dxy": "⚠️ احتياطي — مصدر DTWEXBGS غير متاح",
-                "dxy_change": "⚠️ احتياطي — تغير 5 جلسات غير محسوب من FRED",
-                "nasdaq": "⚠️ احتياطي",
-                "treasury": "⚠️ احتياطي",
-            },
-        }
+def _twelve_data_api_key():
+    """مفتاح Twelve Data من أسرار Streamlit أو متغير بيئة؛ فارغ إذا لم يُضبط."""
+    return get_secret("TWELVE_DATA_API_KEY")
+
+
+# الاستدعاء كل 5 دقائق كحد أقصى لكل خادم كي لا نستهلك حصة Twelve Data المجانية.
+@st.cache_data(ttl=LIVE_PRICE_TTL_SECONDS, max_entries=1, show_spinner=False)
+def _fetch_live_price():
+    return fetch_twelve_price(_twelve_data_api_key())
+
+
+def fetch_auto_snapshot():
+    """لقطة السوق التلقائية فقط (قبل التعديلات اليدوية) للمقارنة في لوحة المدير."""
+    return prepare_model_inputs(apply_live_price(_fetch_snapshot(), _fetch_live_price()))
+
+
+def fetch_all_data():
+    """لقطة السوق مع السعر المباشر ثم تطبيق تعديلات مدير النظام المنشورة والمحلية."""
+    data = apply_live_price(_fetch_snapshot(), _fetch_live_price())
+    repo_overrides = _fetch_manual_overrides()
+    data = apply_overrides(data, repo_overrides)
+
+    session_overrides = st.session_state.get("admin_session_overrides")
+    if isinstance(session_overrides, dict) and session_overrides:
+        data = apply_overrides(data, session_overrides)
+
+    return prepare_model_inputs(data)
